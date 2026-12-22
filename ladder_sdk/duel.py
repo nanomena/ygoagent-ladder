@@ -4,17 +4,20 @@ import random
 import time
 
 from ._client.netduel import constants as C, protocol as P
+from ._client.netduel.actions import SelectResult
 from ._client.netduel.client import DuelError, NetDuelClient
 from .text import say
 
 
 class Agent:
-    """The participant's module: choose(state) is required, new_game(info) and pick_deck(decks) are optional."""
+    """The participant's module. It has choose(state), which picks from a list, or open_seat(info), which reads the
+    raw messages instead; new_game(info), game_over(result) and pick_deck(names) are optional."""
 
     name = "agent"
 
     def __init__(self, module, info):
         self.module, self.info, self.capture = module, info, []
+        self.open, self.seat, self.heard = getattr(module, "open_seat", None), None, []
         start = getattr(module, "new_game", None)
         if start:
             start(dict(info))
@@ -26,6 +29,25 @@ class Agent:
                                 f"choose(state) must return an integer from 0 to {state.n - 1}, not {choice!r}", 
                                 f"choose(state) は 0～{state.n - 1} の整数を返してください（実際は {choice!r}）"))
         return choice
+
+    def bind(self, client):
+        """The game starts and the seat is known."""
+        if self.open:
+            self.seat = self.open(dict(self.info, player=client.result.our_player, main=list(client.main), extra=list(client.extra)))
+
+    def observe_game_message(self, msg, body):
+        if self.seat:
+            self.heard.append((msg, bytes(body)))
+
+    def answer(self, msg, body, _context):
+        """Give the seat everything heard since its last answer; the prompt is the last message."""
+        heard, self.heard = self.heard, []
+        response = self.seat.answer(heard)
+        if not isinstance(response, bytes) or not response:
+            raise DuelError(say(f"answer(messages) 要返回回复的 bytes，实际返回 {response!r}",
+                                f"answer(messages) must return the response as bytes, not {response!r}",
+                                f"answer(messages) は応答を bytes で返してください（実際は {response!r}）"))
+        return SelectResult(msg, body[0], auto_response=response)
 
     def on_duel_end(self, result):
         end = getattr(self.module, "game_over", None)
@@ -49,10 +71,12 @@ class Match:
         deck = self.assignment["deck"]
         info = {"match": self.assignment["id"], "game": number, "deck": deck["name"],
                 "goes_first": self.assignment["goes_first"] == (number == 1)}
+        agent = Agent(self.module, info)
         client = NetDuelClient(
             self.assignment["host"], self.assignment["port"], self.name, deck["main"], deck["extra"],
-            Agent(self.module, info), seed=random.getrandbits(32), timeout=self.timeout, max_options=len(self.cards.cards),
-            card_pool=self.cards, password=self.assignment["code"], allow_match_mode=True)
+            agent, seed=random.getrandbits(32), timeout=self.timeout, max_options=len(self.cards.cards),
+            card_pool=self.cards, password=self.assignment["code"], allow_match_mode=True,
+            track_board=not agent.open, selection_parser=agent.answer if agent.open else None)
         client.ctx.full_phase_menu = True
         client.ctx.full_card_sort_menu = True
         client.ctx.auto_end_phase_discard = False

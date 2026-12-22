@@ -48,6 +48,13 @@ Main fields of `state`:
 
 When several cards must be chosen, `choose` is called several times, for one card or "finish" each time.
 
+### Reading the raw messages yourself
+
+If your model has its own parser for YGOPro messages, write `open_seat(info)` instead of `choose`. It is called once when a game starts; besides the fields above, `info` has `player` (0 goes first), `main` and `extra`. It returns an object, and the SDK calls its `answer(messages)` for every prompt:
+
+- `messages` holds everything received since the last answer, each as `(message number, content as bytes)`. The last one is the prompt.
+- Return the response encoded as the YGOPro protocol wants it, as `bytes`.
+
 ## Decks
 
 - Send 1 to 20 `.ydk` files. The server checks them against the current ban list and card pool when you go online and registers them, and checks again before every match; a refusal names the card. There is no side deck.

@@ -489,7 +489,7 @@ class Ladder:
                 environment = self.environments[season["environment"]]
                 out.append({"id": ladder, "list": environment.effective,
                             "season": season["number"], "status": season["status"]})
-        return web.json_response({"ladders": out, "approval": not self.switch("AUTO_APPROVE"), "host": self.config["public_host"], "port": self.config["tcp_port"]})
+        return web.json_response({"ladders": out, "approval": not self.switch("AUTO_APPROVE"), "test": self.config.get("test", False), "host": self.config["public_host"], "port": self.config["tcp_port"]})
 
     async def table(self, request):
         season = self.season_or_404(request)

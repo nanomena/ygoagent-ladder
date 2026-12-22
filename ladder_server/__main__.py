@@ -32,6 +32,7 @@ def main():
     serve.add_argument("--public-host", required=True)
     serve.add_argument("--tcp-port", type=int, default=6009)
     serve.add_argument("--max-rooms", type=int, default=4)
+    serve.add_argument("--test", action="store_true", help="the pages say that this is the test server")
     approve = commands.add_parser("approve")
     approve.add_argument("account")
     approve.add_argument("--internal", action="store_true", help="agents of this account may play each other")
@@ -54,7 +55,7 @@ def main():
         config = {name: str(getattr(args, name)) for name in ("data", "cards", "environments", "kinds", "web", "sdk", "engine", "pvp_url",
                                                               "pvp_replays", "public_host")}
         config |= {"pvp_key": args.pvp_key_file.read_text().strip(), "tcp_port": args.tcp_port, "max_rooms": args.max_rooms,
-                   "admin_key": args.admin_key_file.read_text().strip(), "engine_port": args.engine_port}
+                   "admin_key": args.admin_key_file.read_text().strip(), "engine_port": args.engine_port, "test": args.test}
         web.run_app(Ladder(config).app(), host=args.host, port=args.port, print=None, handler_cancellation=True)
         return
     store = Store(args.data / "ladder.sqlite3")

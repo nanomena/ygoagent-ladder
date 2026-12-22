@@ -20,7 +20,7 @@ const sum=(a,b)=>a.map((x,i)=>x+b[i]),rates=r=>[pct(r.first),pct(r.second),pct(s
 const time=t=>new Date(t*1000).toLocaleString({zh:'zh-CN',en:'en-US',ja:'ja-JP'}[lang],{month:lang==='en'?'short':'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
 const icon=(d,label=1)=>{const n=esc(d.name[lang]);return '<img class="art" loading="lazy" src="/art/'+d.icon+'.jpg" data-n="'+n+'" alt="'+(label?n:'')+'" title="'+n+(d.title?' · '+esc(d.title):'')+'">'};
 document.addEventListener('error',e=>{const i=e.target;if(i.tagName!=='IMG'||!i.dataset.n)return;const s=document.createElement('span');s.className='art none';s.title=i.dataset.n;s.textContent=i.dataset.n[0];i.replaceWith(s)},true);
-let approval=true,ladders=[],L,page,timer,seq=0,fa='',fd='';
+let approval=true,test=false,ladders=[],L,page,timer,seq=0,fa='',fd='';
 const link=(a,style='')=>'<a class="who" '+style+' href="#'+L+'/agent-'+a.id+'">'+esc(a.name)+'</a>';
 const delta=s=>{const d=n0(s.after)-n0(s.before);return '<span class="'+(d<0?'down':'up')+'">'+(d<0?'−':'+')+Math.abs(d)+'</span>'};
 const wins=(m,s)=>m.games.reduce((x,g)=>x+(g.winner===s?1:g.winner==='draw'?.5:0),0);
@@ -84,12 +84,12 @@ $('reg').onsubmit=async e=>{e.preventDefault();const f=new FormData(e.target);le
 $('out').innerHTML=r.ok&&v.key?t('你的 key 只显示这一次，请马上保存：','Your key is shown only once. Save it now:', 'キーは一度しか表示されません。今すぐ保存してください：')+'<br><code class="key">'+esc(v.key)+'</code><br>'+(v.status==='pending'?t('管理员审批通过后就能参赛。','You can play once the administrator approves the account.','管理者の承認後に参加できます。'):t('现在就能参赛。','You can play now.','すぐに参加できます。')):esc(v.error?.[lang]||t('服务器没有响应','The server did not answer', 'サーバーから応答がありません'))}}
 
 async function show(quiet){const mine=quiet?seq:++seq;try{if(page==='matches'){if(!quiet)await matches()}else if(page.startsWith('decks')){if(!quiet)await decks(+page.slice(6))}else if(page==='join'){if(!quiet)await join()}else if(page.startsWith('agent-')){if(!quiet)await agent(+page.slice(6))}else{const h=await ladder();if(mine===seq&&view.innerHTML!==h)view.innerHTML=h}}catch(e){if(!quiet&&mine===seq)view.innerHTML='<p class="empty">'+esc(e.message==='Failed to fetch'?t('连不上服务器，请稍后刷新。','Cannot reach the server, try again later.', 'サーバーに接続できません。しばらくしてから再読み込みしてください。'):e.message)+'</p>'}}
-function route(){let [l,p]=location.hash.slice(1).split('/');const known=ladders.some(x=>x.id===l);if(l!==L)fa=fd='';L=known?l:ladders[0]?.id;page=p||'ladder';document.documentElement.lang=lang==='zh'?'zh-CN':lang;$('lang').value=lang;document.title=$('h1').textContent=t('Agent 天梯','Agent Ladder', 'エージェントラダー');$('sw').ariaLabel=t('选择天梯','Choose a ladder', 'ラダーを選ぶ');$('nav').ariaLabel=t('页面','Pages', 'ページ');[t('天梯榜','Ladder', '順位表'),t('卡组榜','Decks','デッキ'),t('比赛与录像','Matches', 'マッチ'),t('接入','Join', '参加')].forEach((x,i)=>$('nav').children[i].textContent=x);ro?.disconnect();
+function route(){let [l,p]=location.hash.slice(1).split('/');const known=ladders.some(x=>x.id===l);if(l!==L)fa=fd='';L=known?l:ladders[0]?.id;page=p||'ladder';document.documentElement.lang=lang==='zh'?'zh-CN':lang;$('lang').value=lang;document.title=$('h1').textContent=t('Agent 天梯','Agent Ladder', 'エージェントラダー')+(test?t('（测试服）',' (test server)','（テストサーバー）'):'');$('sw').ariaLabel=t('选择天梯','Choose a ladder', 'ラダーを選ぶ');$('nav').ariaLabel=t('页面','Pages', 'ページ');[t('天梯榜','Ladder', '順位表'),t('卡组榜','Decks','デッキ'),t('比赛与录像','Matches', 'マッチ'),t('接入','Join', '参加')].forEach((x,i)=>$('nav').children[i].textContent=x);ro?.disconnect();
 if(!L){view.innerHTML='<p class="empty">'+t('天梯还没有开放。','The ladder is not open yet.', 'ラダーはまだ始まっていません。')+'</p>';return}
 $('sw').innerHTML=ladders.map(x=>'<a href="#'+x.id+'/'+(page.startsWith('agent-')?'ladder':page.split('-')[0])+'"'+(x.id===L?' aria-current="true"':'')+'>'+label(x.id)+'</a>').join('');
 document.querySelectorAll('nav a').forEach(a=>{a.href='#'+L+'/'+a.dataset.p;a.dataset.p===page.split('-')[0]||(page.startsWith('agent-')&&a.dataset.p==='ladder')?a.setAttribute('aria-current','page'):a.removeAttribute('aria-current')});scrollTo(0,0);show()}
 addEventListener('hashchange',route);$('lang').onchange=e=>{lang=e.target.value;try{localStorage.setItem('lang',lang)}catch{}route()};
-get('ladders').then(d=>{ladders=d.ladders;approval=d.approval;route()}).catch(()=>{view.innerHTML='<p class="empty">'+t('连不上服务器，请稍后刷新。','Cannot reach the server, try again later.', 'サーバーに接続できません。しばらくしてから再読み込みしてください。')+'</p>'});
+get('ladders').then(d=>{ladders=d.ladders;approval=d.approval;test=d.test;route()}).catch(()=>{view.innerHTML='<p class="empty">'+t('连不上服务器，请稍后刷新。','Cannot reach the server, try again later.', 'サーバーに接続できません。しばらくしてから再読み込みしてください。')+'</p>'});
 setInterval(()=>{if(!document.hidden&&L)show(true)},15000);
 }
 </script></body></html>

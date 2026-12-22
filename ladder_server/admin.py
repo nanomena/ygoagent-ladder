@@ -34,6 +34,7 @@ class Admin:
     def __init__(self, ladder, key):
         self.ladder, self.store, self.key = ladder, ladder.store, key
         self.sessions = {}
+        self.cookie = "admin-test" if ladder.config.get("test") else "admin"  # cookies do not tell ports apart
         self.recent = Recent()
         LOG.addHandler(self.recent)
 
@@ -42,7 +43,7 @@ class Admin:
                 web.get("/api/admin/overview", self.overview), web.post("/api/admin/act", self.act)]
 
     def allow(self, request):
-        token = request.cookies.get("admin", "")
+        token = request.cookies.get(self.cookie, "")
         if self.sessions.get(token, 0) < time.time():
             self.sessions.pop(token, None)
             raise web.HTTPUnauthorized(text=json.dumps({"error": {
@@ -63,12 +64,12 @@ class Admin:
         token = secrets.token_urlsafe(32)
         self.sessions[token] = now + SESSION
         response = web.json_response({"ok": True})
-        response.set_cookie("admin", token, max_age=SESSION, path="/api/admin", httponly=True, samesite="Strict",
+        response.set_cookie(self.cookie, token, max_age=SESSION, path="/api/admin", httponly=True, samesite="Strict",
                             secure=request.headers.get("X-Forwarded-Proto") == "https")
         return response
 
     async def logout(self, request):
-        self.sessions.pop(request.cookies.get("admin", ""), None)
+        self.sessions.pop(request.cookies.get(self.cookie, ""), None)
         return web.json_response({"ok": True})
 
     # reading
@@ -109,7 +110,7 @@ class Admin:
         environments = [{"id": e.id, "ladder": e.ladder, "effective": e.effective, "pool": len(e.pool), "limits": len(e.limits),
                          "no_script": len(e.no_script)} for e in self.ladder.environments.values()]
         return web.json_response({
-            "now": time.time(), "engine": self.ladder.engine, "engine_up": engine, "gateway_up": gateway,
+            "now": time.time(), "test": self.ladder.config.get("test", False), "engine": self.ladder.engine, "engine_up": engine, "gateway_up": gateway,
             "paused": self.ladder.switch("PAUSE"), "auto_approve": self.ladder.switch("AUTO_APPROVE"), "rooms": self.ladder.config["max_rooms"], "machine": self.machine(),
             "waiting": [{"ladder": entry["ladder"], "agent": f"{entry['name']} {entry['version']}", "deck": deck["name"]}
                         for entry, deck, *_ in self.ladder.waiting.values()],

@@ -33,6 +33,16 @@
 
    `ladder` 在这里代表 `sudo -u ladder env -C /opt/agent-ladder/ladder /opt/agent-ladder/venv/bin/python -m ladder_server --data /var/lib/agent-ladder/ladder`。
 
+## 测试服
+
+在同一台机器上再装一套独立的天梯，用来试模型和新版本。数据、密钥和引擎都单独一份，页面标明“测试服”，网页在 8443 端口，对战在 6010 端口：
+
+```
+sudo TEST=1 ROOMS=2 bash deploy/install.sh 公网IP ygo-model-duel-server目录 /opt/agent-ladder/engine
+```
+
+云服务商的安全组要放行 TCP 8443 和 6010。文件和服务的名字都以 `agent-ladder-test` 开头。测试服没有每日备份，也不能用 `update-cards.sh` 更新；引擎换了版本后，把上面的命令再运行一次。
+
 ## 位置
 
 | 路径 | 内容 |

@@ -3,19 +3,31 @@
 #   deploy/install.sh PUBLIC_IP GATEWAY_DIR [ENGINE_DIR]
 # GATEWAY_DIR: ygo-model-duel-server with patches/gateway-seat-decks.patch. ENGINE_DIR: the built engine with
 # patches/engine-replay-per-game.patch, needed the first time. docs/deploy.md tells how to prepare both.
+# TEST=1 installs a second ladder beside the first, with its own data, keys and engine: the test server. Its names end
+# in -test, its pages are on port 8443 and its duels on 6010; it uses the certificate of the first.
 # Expects Node in /opt/node, certbot in /opt/certbot, nginx and sqlite3. Data and keys are never overwritten.
 set -euo pipefail
 host=$1 gateway=$2 engine=${3:-} rooms=${ROOMS:-6}
 here=$(cd "$(dirname "$0")/.." && pwd)
-root=/opt/agent-ladder state=/var/lib/agent-ladder etc=/etc/agent-ladder
+name=agent-ladder test= units=(engine gateway web daily cert)
+if [ -n "${TEST:-}" ]; then
+    name=agent-ladder-test test=--test units=(engine gateway web)
+fi
+root=/opt/$name state=/var/lib/$name etc=/etc/$name
+fill() {
+    sed "s/@HOST@/$host/; s/@ROOMS@/$rooms/; s/@TEST@/$test/" "$1" | if [ -z "$test" ]; then cat; else
+        sed -E '/^# port 80/,$d; s/agent-ladder/agent-ladder-test/g; s#(letsencrypt/live/agent-ladder)-test#\1#; s/ladder_login/ladder_test_login/g
+            s/\b6009\b/6010/g; s/\b443\b/8443/g; s/\b7711\b/7721/g; s/\b1791([1-5])\b/1792\1/g; s/\b8790\b/8791/g; s/\b8080\b/8081/g'
+    fi
+}
 base=$root/engine/resources/current/ygopro/base
 
 id ladder >/dev/null 2>&1 || useradd --system --home-dir "$state" --shell /usr/sbin/nologin ladder
 install -d "$root" /var/www/acme
 install -d -o root -g ladder -m 750 "$etc"
 install -d -o ladder -g ladder -m 750 "$state" "$state"/{engine,gateway,gateway/provisioning,ladder,ladder/backups}
-for name in pvp admin; do
-    [ -s "$etc/$name.key" ] || openssl rand -hex 32 > "$etc/$name.key"
+for secret in pvp admin; do
+    [ -s "$etc/$secret.key" ] || openssl rand -hex 32 > "$etc/$secret.key"
 done
 key=$(cat "$etc/pvp.key")
 printf 'PVP_INTERNAL_KEY=%s\nTOURNAMENT_INTERNAL_KEY=%s\nADMIN_API_KEY=%s\n' "$key" "$key" "$key" > "$etc/keys.env"
@@ -29,11 +41,14 @@ rsync -a --delete --exclude .git --exclude runtime --exclude .venv "$gateway/" "
 rsync -a --delete --exclude .git --exclude __pycache__ "$here/" "$root/ladder/"
 python3 "$root/ladder/tools/build_sdk.py" "$root/ladder/dist/sdk.zip"
 chown -R root:root "$root" && chmod -R go-w "$root" && chmod -R a+rX "$root"
-[ -s "$root/ENGINE" ] || echo unknown > "$root/ENGINE"
+[ -s "$root/ENGINE" ] || cp "$engine/../ENGINE" "$root/ENGINE" 2>/dev/null || echo unknown > "$root/ENGINE"
 python3 "$root/ladder/tools/check_scripts.py" --write --cards "$base/cards.cdb" --scripts "$base/script" "$root"/ladder/environments/*.json
 
-for unit in "$here"/deploy/agent-ladder-*.{service,timer}; do
-    sed "s/@HOST@/$host/; s/@ROOMS@/$rooms/" "$unit" > "/etc/systemd/system/$(basename "$unit")"
+for unit in "${units[@]}"; do
+    for kind in service timer; do
+        file=$here/deploy/agent-ladder-$unit.$kind
+        [ ! -e "$file" ] || fill "$file" > "/etc/systemd/system/$name-$unit.$kind"
+    done
 done
 systemctl daemon-reload
 
@@ -44,10 +59,10 @@ if [ ! -s /etc/letsencrypt/live/agent-ladder/fullchain.pem ]; then
     /opt/certbot/bin/certbot certonly --non-interactive --agree-tos --register-unsafely-without-email --webroot -w /var/www/acme \
         --cert-name agent-ladder --preferred-profile shortlived --ip-address "$host"
 fi
-sed "s/@HOST@/$host/" "$here/deploy/nginx.conf" > /etc/nginx/conf.d/agent-ladder.conf
+fill "$here/deploy/nginx.conf" > "/etc/nginx/conf.d/$name.conf"
 nginx -t && systemctl reload-or-restart nginx
 
-systemctl enable -q nginx agent-ladder-{engine,gateway,web}.service agent-ladder-{daily,cert}.timer
-systemctl restart agent-ladder-{engine,gateway,web}.service
-systemctl start agent-ladder-{daily,cert}.timer
-systemctl --no-pager --plain list-units 'agent-ladder-*'
+systemctl enable -q nginx "$name"-{engine,gateway,web}.service
+systemctl restart "$name"-{engine,gateway,web}.service
+[ -n "$test" ] || systemctl enable -q --now "$name"-{daily,cert}.timer
+systemctl --no-pager --plain list-units "$name-*"

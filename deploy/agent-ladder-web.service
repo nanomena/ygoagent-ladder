@@ -6,7 +6,7 @@ After=network.target agent-ladder-gateway.service
 User=ladder
 WorkingDirectory=/opt/agent-ladder/ladder
 Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
-ExecStart=/opt/agent-ladder/venv/bin/python -m ladder_server --data /var/lib/agent-ladder/ladder serve --host 127.0.0.1 --port 8080 --cards /opt/agent-ladder/engine/resources/current/ygopro/base/cards.cdb --environments environments --kinds kinds --web web --sdk dist/sdk.zip --engine /opt/agent-ladder/ENGINE --pvp-key-file /etc/agent-ladder/pvp.key --admin-key-file /etc/agent-ladder/admin.key --pvp-replays /var/lib/agent-ladder/gateway --public-host @HOST@ --tcp-port 6009 --max-rooms @ROOMS@
+ExecStart=/opt/agent-ladder/venv/bin/python -m ladder_server --data /var/lib/agent-ladder/ladder serve --host 127.0.0.1 --port 8080 --cards /opt/agent-ladder/engine/resources/current/ygopro/base/cards.cdb --environments environments --kinds kinds --web web --sdk dist/sdk.zip --engine /opt/agent-ladder/ENGINE --pvp-key-file /etc/agent-ladder/pvp.key --admin-key-file /etc/agent-ladder/admin.key --pvp-replays /var/lib/agent-ladder/gateway --public-host @HOST@ --tcp-port 6009 --engine-port 7711 --pvp-url http://127.0.0.1:8790 --max-rooms @ROOMS@ @TEST@
 LimitNOFILE=8192
 Restart=always
 RestartSec=3

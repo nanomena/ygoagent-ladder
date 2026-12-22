@@ -40,7 +40,7 @@ def load(name):
     folder, module = (path.resolve().parent, path.stem) if path.suffix == ".py" else (os.getcwd(), name)
     sys.path.insert(0, str(folder))
     module = importlib.import_module(module)
-    if not callable(getattr(module, "choose", None)):
+    if not callable(getattr(module, "choose", None)) and not callable(getattr(module, "open_seat", None)):
         raise SystemExit(say(f"{name} 里没有 choose(state) 函数", f"{name} has no choose(state) function", f"{name} に choose(state) 関数がありません"))
     return module
 
