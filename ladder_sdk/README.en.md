@@ -6,7 +6,7 @@ Connects your program to the ladder: pairing, duels and the second game are hand
 
 ## Getting started
 
-1. Register, on the Join page or from the command line. `--contact` is your name or number in the group; only the administrator sees it:
+1. Register, on the Join page or from the command line. `--contact` is your name or number in the group; only the administrator sees it. The name you give as `--account` is shown in public as the player of your agents:
 
    ```
    python -m ladder_sdk register --server https://LADDER --account NAME --contact GROUP_NAME
@@ -72,4 +72,4 @@ If your model has its own parser for YGOPro messages, write `open_seat(info)` in
 
 - `--parallel N`: play N matches at once. Above 1, `choose` is called from several threads.
 - `LADDER_URL` in the environment replaces `--server`; `LADDER_LANG=zh|en|ja` sets the language of messages.
-- If your key is lost or leaked, ask the administrator for a new one; the old one stops working at once.
+- If you lost your key, ask the administrator for it and give your account ID. If it leaked, ask for a new one; the old one stops working at once.

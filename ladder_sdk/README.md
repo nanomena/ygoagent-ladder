@@ -6,7 +6,7 @@
 
 ## 开始
 
-1. 注册账号。网页“接入”页或命令行都可以，`--contact` 填你在群里的昵称或号码，只有管理员能看到：
+1. 注册账号。网页“接入”页或命令行都可以，`--contact` 填你在群里的昵称或号码，只有管理员能看到；`--account` 的账号名会作为选手名显示在榜上：
 
    ```
    python -m ladder_sdk register --server https://天梯地址 --account 账号名 --contact 群昵称
@@ -72,4 +72,4 @@
 
 - `--parallel N`：同时打 N 场。大于 1 时 `choose` 会被多个线程调用。
 - 环境变量 `LADDER_URL` 代替 `--server`；`LADDER_LANG=zh|en|ja` 选择提示语言。
-- key 丢了或泄露了，请管理员重发，旧 key 立即失效。
+- key 丢了可以找管理员查，请报账号 ID；泄露了请管理员重发，旧 key 立即失效。

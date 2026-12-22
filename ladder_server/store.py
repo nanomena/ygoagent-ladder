@@ -1,8 +1,11 @@
 """SQLite storage. Every change that affects a rating happens in one transaction."""
 
+import base64
 from contextlib import contextmanager
 import hashlib
+import hmac
 import json
+import os
 from pathlib import Path
 import secrets
 import sqlite3
@@ -13,7 +16,7 @@ from .decks import Refused
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS accounts(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL COLLATE NOCASE,
-  key_hash TEXT UNIQUE NOT NULL, contact TEXT UNIQUE NOT NULL, origin TEXT NOT NULL,
+  key_hash TEXT UNIQUE NOT NULL, key_seed TEXT NOT NULL DEFAULT '', contact TEXT UNIQUE NOT NULL, origin TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'active', 'disabled')),
   internal INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS seasons(id INTEGER PRIMARY KEY, ladder TEXT NOT NULL, number INTEGER NOT NULL,
@@ -61,12 +64,31 @@ def hashed(secret):
     return hashlib.sha256(secret.encode()).hexdigest()
 
 
+def own_secret(path):
+    """Account keys are made from this. It is a file of its own, so that a copy of the database gives no key away."""
+    if not path.exists():
+        draft = path.with_name(f"{path.name}.{secrets.token_hex(4)}")
+        with open(os.open(draft, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
+            out.write(secrets.token_bytes(32))
+            out.flush()
+            os.fsync(out.fileno())
+        try:
+            os.link(draft, path)  # whole or not at all, and never over another one
+        except FileExistsError:
+            pass
+        draft.unlink()
+    return path.read_bytes()
+
+
 class Store:
     def __init__(self, path):
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(path, isolation_level=None, timeout=30)
         self.db.row_factory = sqlite3.Row
         self.db.executescript("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;" + SCHEMA)
+        if "key_seed" not in {row["name"] for row in self.all("PRAGMA table_info(accounts)")}:
+            self.db.execute("ALTER TABLE accounts ADD COLUMN key_seed TEXT NOT NULL DEFAULT ''")
+        self.secret = own_secret(Path(path).with_name("account.secret"))
 
     def all(self, sql, *values):
         return [dict(row) for row in self.db.execute(sql, values)]
@@ -88,14 +110,18 @@ class Store:
     # accounts
 
     def register(self, name, contact, origin=""):
-        """A new account waits for the administrator. contact: who this is in the group, shown to the administrator only."""
+        """A new account waits for the administrator. contact: who this is in the group, shown to the administrator only.
+
+        Returns its number and its key. The number never changes and stands for the account everywhere; the name is only shown.
+        It is drawn at random, so the number of a request that expired does not come back with another person's.
+        """
         name, contact = (" ".join(text.split()) if isinstance(text, str) else "" for text in (name, contact))
         if not 1 <= len(name) <= 24 or not name.isprintable():
             raise Refused("账号名要 1 到 24 个字", "an account name has 1 to 24 characters", "アカウント名は 1～24 文字です")
         if not 2 <= len(contact) <= 40 or not contact.isprintable():
             raise Refused("请填写你在群里的昵称或号码（2 到 40 个字）", "give your name or number in the group (2 to 40 characters)",
                           "グループでの名前か番号を入力してください（2～40 文字）")
-        key = "ladder-" + secrets.token_urlsafe(32)
+        seed, key = self._draw_key()
         with self.transaction():
             if self.one("SELECT 1 FROM accounts WHERE name=?", name):
                 raise Refused("这个账号名已被使用", "this account name is taken", "このアカウント名は使われています")
@@ -106,26 +132,46 @@ class Store:
             if self.one("SELECT COUNT(*) AS n FROM accounts WHERE status='pending'")["n"] >= PENDING:
                 raise Refused("等待审批的申请太多，请稍后再试", "too many requests are waiting, try again later",
                               "承認待ちの申請が多すぎます。しばらくしてから試してください")
-            self.db.execute("INSERT INTO accounts(name, key_hash, contact, origin, created) VALUES(?,?,?,?,?)",
-                            (name, hashed(key), contact.casefold(), origin, time.time()))
-        return key
+            number = None
+            while number is None or self.one("SELECT 1 FROM accounts WHERE id=?", number):
+                number = 10_000_000 + secrets.randbelow(90_000_000)
+            self.db.execute("INSERT INTO accounts(id, name, key_hash, key_seed, contact, origin, created) VALUES(?,?,?,?,?,?,?)",
+                            (number, name, hashed(key), seed, contact.casefold(), origin, time.time()))
+        return number, key
 
     def drop_stale_requests(self):
         """Accounts nobody approved in time; the name and the group identity are free again."""
         return self.db.execute("DELETE FROM accounts WHERE status='pending' AND created<?", (time.time() - EXPIRES,)).rowcount
 
-    def set_account(self, name, **values):
+    def set_account(self, number, **values):
         """status: pending, active or disabled; internal: whether its agents may play each other."""
         for column in values:
             if column not in ("status", "internal"):
                 raise KeyError(column)
-            if not self.db.execute(f"UPDATE accounts SET {column}=? WHERE name=?", (values[column], name)).rowcount:
+            if not self.db.execute(f"UPDATE accounts SET {column}=? WHERE id=?", (values[column], number)).rowcount:
                 raise Refused("没有这个账号", "no such account", "このアカウントはありません")
 
-    def new_key(self, name):
-        key = "ladder-" + secrets.token_urlsafe(32)
-        if not self.db.execute("UPDATE accounts SET key_hash=? WHERE name=?", (hashed(key), name)).rowcount:
+    def _key(self, seed):
+        return "ladder-" + base64.urlsafe_b64encode(hmac.digest(self.secret, seed.encode(), "sha256")).decode().rstrip("=")
+
+    def _draw_key(self):
+        seed = secrets.token_hex(16)
+        return seed, self._key(seed)
+
+    def new_key(self, number):
+        seed, key = self._draw_key()
+        if not self.db.execute("UPDATE accounts SET key_hash=?, key_seed=? WHERE id=?", (hashed(key), seed, number)).rowcount:
             raise Refused("没有这个账号", "no such account", "このアカウントはありません")
+        return key
+
+    def key(self, number):
+        """The key in force, for the administrator."""
+        row = self.one("SELECT key_hash, key_seed FROM accounts WHERE id=?", number)
+        if not row:
+            raise Refused("没有这个账号", "no such account", "このアカウントはありません")
+        key = self._key(row["key_seed"])
+        if hashed(key) != row["key_hash"]:  # issued before keys could be shown, or the secret was replaced
+            raise Refused("这个 key 查不出来，请重发一个", "this key cannot be shown, issue a new one", "このキーは表示できません。再発行してください")
         return key
 
     def account(self, key):

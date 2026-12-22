@@ -48,14 +48,14 @@ sudo TEST=1 ROOMS=2 bash deploy/install.sh 公网IP ygo-model-duel-server目录 
 | 路径 | 内容 |
 |---|---|
 | `/opt/agent-ladder` | 程序：`engine`、`gateway`、`ladder`，`ENGINE` 文件记录引擎、脚本和卡片的版本 |
-| `/var/lib/agent-ladder/ladder` | 数据库、录像、卡图、备份 |
+| `/var/lib/agent-ladder/ladder` | 数据库、录像、卡图、备份；`account.secret` 用来算出选手的 key，不进备份，丢了只是查不到旧 key，不影响参赛 |
 | `/etc/agent-ladder` | 内部密钥；`admin.key` 是管理员页 `/admin` 的登录密钥 |
 
 服务：`agent-ladder-engine`、`agent-ladder-gateway`、`agent-ladder-web`。每日备份 `agent-ladder-daily.timer` 保留两周；证书 `agent-ladder-cert.timer` 自动续期，IP 证书有效期只有 6 天。引擎只允许本机连接。
 
 ## 日常
 
-- 审批、停用、重发 key、暂停匹配、作废比赛、改归类规则、开关赛季都在 `/admin`。命令行可用 `accounts`、`approve`、`disable`、`new-key`、`season-open`、`season-close`。
+- 审批、停用、查看和重发 key、暂停匹配、作废比赛、改归类规则、开关赛季都在 `/admin`。命令行可用 `accounts`、`approve`、`disable`、`key`、`new-key`、`season-open`、`season-close`，其中账号用 `accounts` 列出的 ID 指定。
 - **更新脚本和卡片**：`sudo bash /opt/agent-ladder/ladder/deploy/update-cards.sh`。它先暂停匹配，等进行中的比赛打完再换，然后重启。
 - **更新 ocgcore**：上面的脚本会提示 npm 上有没有新版本。先在引擎的副本里升级并试打，再用 `install.sh` 换上。
 - **换禁卡表**：用 `tools/build_environment.py` 生成新的环境文件，结束旧赛季，用新文件开新赛季。

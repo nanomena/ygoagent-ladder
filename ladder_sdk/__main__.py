@@ -145,7 +145,7 @@ def main():
     parser = argparse.ArgumentParser(prog="ladder_sdk", description=say("Agent 天梯 SDK", "Agent ladder SDK", "エージェントラダー SDK"))
     commands = parser.add_subparsers(dest="command", required=True)
     register = commands.add_parser("register", help=say("注册账号并取得 key", "register an account and get its key", "アカウントを登録してキーを受け取る"))
-    register.add_argument("--account", required=True, help=say("账号名", "account name", "アカウント名"))
+    register.add_argument("--account", required=True, help=say("账号名，也是榜上显示的选手名", "account name, shown in public as the player", "アカウント名。選手名として公開されます"))
     register.add_argument("--contact", required=True, help=say("你在群里的昵称或号码，只有管理员能看到", "your name or number in the group, shown to the administrator only",
                                                                    "グループでの名前か番号。管理者だけに表示されます"))
     register.add_argument("--key-file", default="key.txt")
@@ -174,7 +174,8 @@ def main():
             descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(descriptor, "w") as out:
                 out.write(answer["key"] + "\n")
-            print(say(f"注册成功，key 已存到 {path}", f"registered; the key is in {path}", f"登録しました。キーは {path} に保存しました"))
+            print(say(f"注册成功，账号 ID 是 {answer['id']}，key 已存到 {path}", f"registered; your account ID is {answer['id']}, the key is in {path}",
+                      f"登録しました。アカウント ID は {answer['id']}、キーは {path} に保存しました"))
             if answer["status"] == "pending":
                 print(say("管理员审批通过后就能参赛", "you can play once the administrator approves the account", "管理者の承認後に参加できます"))
         elif args.command == "check":

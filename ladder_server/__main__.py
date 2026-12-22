@@ -34,11 +34,12 @@ def main():
     serve.add_argument("--max-rooms", type=int, default=4)
     serve.add_argument("--test", action="store_true", help="the pages say that this is the test server")
     approve = commands.add_parser("approve")
-    approve.add_argument("account")
+    approve.add_argument("account", type=int, help="its number, see accounts")
     approve.add_argument("--internal", action="store_true", help="agents of this account may play each other")
-    commands.add_parser("disable").add_argument("account")
+    commands.add_parser("disable").add_argument("account", type=int)
     key = commands.add_parser("new-key")
-    key.add_argument("account")
+    key.add_argument("account", type=int)
+    commands.add_parser("key", help="show the key of an account").add_argument("account", type=int)
     opened = commands.add_parser("season-open")
     opened.add_argument("environment", type=Path, help="environment file")
     opened.add_argument("--days", type=float)
@@ -65,14 +66,16 @@ def main():
         store.set_account(args.account, status="disabled")
     elif args.command == "new-key":
         print(store.new_key(args.account))
+    elif args.command == "key":
+        print(store.key(args.account))
     elif args.command == "season-open":
         ends = args.days and datetime.datetime.now().timestamp() + args.days * 86400
         store.open_season(decks.load_environment(args.environment), ends, args.decay, args.trial)
     elif args.command == "season-close":
         store.close_season(args.ladder)
     else:
-        for row in store.all("SELECT c.name, c.contact, c.status, c.internal, COUNT(g.id) AS agents FROM accounts c "
-                             "LEFT JOIN agents g ON g.account=c.id GROUP BY c.id"):
+        for row in store.all("SELECT c.id, c.name, c.contact, c.status, c.internal, COUNT(g.id) AS agents FROM accounts c "
+                             "LEFT JOIN agents g ON g.account=c.id GROUP BY c.id ORDER BY c.created"):
             print(row)
 
 

@@ -129,12 +129,12 @@ class Ladder:
         body = await request.json()
         address = request.headers.get("X-Real-IP", "")  # kept only as a keyed hash, to point out repeated registrations
         origin = address and hmac.new(self.config["pvp_key"].encode(), address.encode(), hashlib.sha256).hexdigest()[:16]
-        key = self.store.register(body["name"], body["contact"], origin)
+        number, key = self.store.register(body["name"], body["contact"], origin)
         status = "active" if self.switch("AUTO_APPROVE") else "pending"
         if status == "active":
-            self.store.set_account(" ".join(body["name"].split()), status=status)
-        LOG.info("a new account (%s): %s", status, body["name"][:24])
-        return web.json_response({"key": key, "status": status})
+            self.store.set_account(number, status=status)
+        LOG.info("a new account (%s): %s %s", status, number, body["name"][:24])
+        return web.json_response({"id": number, "key": key, "status": status})
 
     async def enter(self, request):
         account = self.account(request)
@@ -460,7 +460,7 @@ class Ladder:
     # public pages
 
     def agent_view(self, row):
-        return {"id": row["id"], "name": row["name"], "version": row["version"], "elo": round(row["elo"], 1),
+        return {"id": row["id"], "name": row["name"], "version": row["version"], "player": row["player"], "elo": round(row["elo"], 1),
                 "error": round(Z95 * row["error"], 1), "games": row["games"]}
 
     def match_view(self, row, people, icons):
@@ -473,9 +473,9 @@ class Ladder:
              "replay": bool(g["replay_sha256"])} for g in row["games"]]}
 
     def lookups(self, season):
-        rows = self.store.all("SELECT e.id, e.elo, e.error, e.games, g.name, g.version FROM entries e JOIN agents g ON g.id=e.agent "
-                              "WHERE e.season=? ORDER BY e.elo DESC", season)
-        people = {row["id"]: {"id": row["id"], "name": row["name"], "version": row["version"]} for row in rows}
+        rows = self.store.all("SELECT e.id, e.elo, e.error, e.games, g.name, g.version, c.name AS player FROM entries e "
+                              "JOIN agents g ON g.id=e.agent JOIN accounts c ON c.id=g.account WHERE e.season=? ORDER BY e.elo DESC", season)
+        people = {row["id"]: {key: row[key] for key in ("id", "name", "version", "player")} for row in rows}
         icons = {row["id"]: {"kind": row["kind"], "name": json.loads(row["name"]), "title": row["title"], "icon": row["icon"]}
                  for row in self.store.all("SELECT d.id, d.name AS title, d.icon, d.kind, k.name FROM decks d JOIN entries e ON e.id=d.entry "
                                            "JOIN kinds k ON k.id=d.kind WHERE e.season=?", season)}

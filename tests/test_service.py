@@ -119,8 +119,9 @@ class Bench:
         return await response.json()
 
     async def agent(self, name, ladder="md", internal=False):
-        key = (await self.post("/api/register", {"name": "acc " + name, "contact": "member " + name}))["key"]
-        self.store.set_account("acc " + name, status="active", internal=internal)
+        account = await self.post("/api/register", {"name": "acc " + name, "contact": "member " + name})
+        key = account["key"]
+        self.store.set_account(account["id"], status="active", internal=internal)
         entered = await self.post("/api/enter", {"ladder": ladder, "agent": name, "version": "1",
                                                  "decks": [{"name": "deck " + name, "ydk": YDK}]}, key)
         return {"key": key, "entry": entered["entry"], "deck": entered["decks"][0]["digest"], "name": name}
@@ -168,7 +169,8 @@ def test_a_match_from_pairing_to_the_page(world):
         assert table["matches"] == 1 and [x["games"] for x in table["agents"]] == [2, 2]
         winner = table["agents"][0]
         assert winner["elo"] > 1500 > table["agents"][1]["elo"] and winner["first"] == [1, 0, 1] and winner["form"] == ["w", "w"]
-        assert winner["placed"] and winner["decks"][0]["name"]["en"] == "One"
+        assert winner["placed"] and winner["decks"][0]["name"]["en"] == "One" and winner["player"] == "acc " + winner["name"]
+        assert table["latest"]["a"]["agent"]["player"].startswith("acc ") and "member" not in json.dumps(table)
         await t.event(one["id"], 2, "a", GOOD)  # the late replay is attached, the score is not counted twice
         assert (await t.get("/api/ladders/md"))["agents"][0]["elo"] == winner["elo"]
         games = (await t.get("/api/ladders/md/matches"))["matches"][0]["games"]
@@ -347,11 +349,12 @@ def test_refusals(world):
         await t.post("/api/wait", {"entry": a["entry"], "slot": "s"}, "wrong", 401)
         for name, contact in (("x", ""), ("", "someone"), ("acc A", "someone"), ("x", "Member  a")):  # one account per member
             await t.post("/api/register", {"name": name, "contact": contact}, status=400)
-        key = (await t.post("/api/register", {"name": "x", "contact": "someone"}))["key"]
+        account = await t.post("/api/register", {"name": "x", "contact": "someone"})
+        number, key = account["id"], account["key"]
         assert "审批" in (await t.post("/api/enter", good, key, 403))["error"]["zh"]
-        t.store.set_account("x", status="active")
+        t.store.set_account(number, status="active")
         await t.post("/api/enter", good, key)
-        t.store.set_account("x", status="disabled")
+        t.store.set_account(number, status="disabled")
         await t.post("/api/enter", good, key, 403)
         assert key not in json.dumps(t.store.all("SELECT * FROM accounts"))
     scenario(world, body)
@@ -475,14 +478,31 @@ def test_season_end(world):
 def test_requests_nobody_approves_expire(world):
     async def body(t):
         a = await t.agent("A")
-        for name in "XY":
-            await t.post("/api/register", {"name": name, "contact": "member " + name})
+        old = [(await t.post("/api/register", {"name": name, "contact": "member " + name}))["id"] for name in "XY"][0]
         t.store.db.execute("UPDATE accounts SET created=created-90000 WHERE name IN ('acc A', 'X')")
         await t.ladder.accounts()
         assert {x["name"] for x in t.store.all("SELECT name FROM accounts")} == {"Y", "acc A"}
-        await t.post("/api/register", {"name": "X", "contact": "member X"})
-        assert t.store.account(a["key"])
+        again = await t.post("/api/register", {"name": "X", "contact": "another member"})
+        assert 10_000_000 <= again["id"] < 100_000_000 and again["id"] != old
+        await t.post("/api/admin/login", {"key": "admin-key"})  # the page of the administrator still shows the request that expired
+        await t.post("/api/admin/act", {"action": "approve", "account": old}, status=400)
+        assert t.store.account(again["key"])["status"] == "pending" and t.store.account(a["key"])
     scenario(world, body)
+
+
+def test_a_database_from_before_keys_could_be_shown(tmp_path):
+    path = tmp_path / "old.sqlite3"
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE accounts(id INTEGER PRIMARY KEY, name TEXT, key_hash TEXT, contact TEXT, origin TEXT, status TEXT, "
+                   "internal INTEGER, created REAL)")
+        db.execute("INSERT INTO accounts VALUES(1, 'old', ?, 'c', '', 'active', 0, 1)", (hashlib.sha256(b"ladder-old").hexdigest(),))
+    store = Store(path)
+    assert store.account("ladder-old")["name"] == "old"
+    with pytest.raises(decks.Refused):
+        store.key(1)
+    key = store.new_key(1)
+    assert Store(path).key(1) == key and store.account(key)["id"] == 1 and not store.account("ladder-old")
+    assert (tmp_path / "account.secret").stat().st_mode & 0o777 == 0o600
 
 
 def test_admin(world):
@@ -509,13 +529,17 @@ def test_admin(world):
         waiting = (await t.get("/api/admin/overview"))["accounts"][:2]
         assert [(x["name"], x["status"], x["same_network"]) for x in waiting] == [("C", "pending", ["D"]), ("D", "pending", ["C"])]
         assert "192.0.2.7" not in json.dumps(waiting)
-        await act(action="approve", name="C")
+        number = {x["name"]: x["id"] for x in (await t.get("/api/admin/overview"))["accounts"]}
+        await act(action="approve", account=number["C"])
         assert t.store.one("SELECT status FROM accounts WHERE name='C'")["status"] == "active"
-        await act(action="disable", name="acc A")
+        await act(action="disable", account=number["acc A"])
         await t.post("/api/wait", {"entry": a["entry"], "slot": "s"}, a["key"], 403)
-        await act(action="approve", name="acc A")
-        fresh = (await act(action="new-key", name="acc A"))["secret"]
+        await act(action="approve", account=number["acc A"])
+        fresh = (await act(action="new-key", account=number["acc A"]))["secret"]
         await t.post("/api/wait", {"entry": a["entry"], "slot": "s"}, a["key"], 401)
+        assert (await act(action="show-key", account=number["acc A"]))["secret"] == fresh
+        assert (await act(action="show-key", account=number["acc B"]))["secret"] == b["key"]
+        assert fresh not in "".join(t.store.db.iterdump()) and fresh not in json.dumps(await t.get("/api/admin/overview"))
         await act(action="pause")
         waiting = asyncio.create_task(t.pair({**a, "key": fresh}, b))
         await asyncio.sleep(2.5)

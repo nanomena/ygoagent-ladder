@@ -98,7 +98,7 @@ class Admin:
                    "(SELECT COUNT(*) FROM games g WHERE g.match=m.id) AS games FROM matches m JOIN seasons s ON s.id=m.season "
                    "JOIN entries ea ON ea.id=m.a JOIN entries eb ON eb.id=m.b JOIN agents ga ON ga.id=ea.agent "
                    "JOIN agents gb ON gb.id=eb.agent WHERE m.status=? ORDER BY m.id DESC LIMIT ?")
-        accounts = self.store.all("SELECT id, name, contact, origin, internal, status, created FROM accounts ORDER BY status!='pending', id")
+        accounts = self.store.all("SELECT id, name, contact, origin, internal, status, created FROM accounts ORDER BY status!='pending', created")
         shared = {}
         for account in accounts:
             shared.setdefault(account["origin"], []).append(account["name"])
@@ -132,11 +132,13 @@ class Admin:
         body = await request.json()
         action, answer = body["action"], {"ok": True}
         if action == "new-key":
-            answer["secret"] = self.store.new_key(body["name"])
+            answer["secret"] = self.store.new_key(int(body["account"]))
+        elif action == "show-key":
+            answer["secret"] = self.store.key(int(body["account"]))
         elif action in ("approve", "disable"):
-            self.store.set_account(body["name"], status="active" if action == "approve" else "disabled")
+            self.store.set_account(int(body["account"]), status="active" if action == "approve" else "disabled")
         elif action in ("internal", "external"):
-            self.store.set_account(body["name"], internal=action == "internal")
+            self.store.set_account(int(body["account"]), internal=action == "internal")
         elif action == "void":
             match = self.store.match(int(body["id"]))
             if match and match["status"] == "playing":
@@ -155,5 +157,5 @@ class Admin:
             self.store.classify_again(self.ladder.kinds.classify)
         else:
             raise Refused("没有这个操作", "no such action", "この操作はありません")
-        LOG.info("admin: %s %s", action, " ".join(str(body[k]) for k in ("name", "id", "ladder", "environment") if k in body))
+        LOG.info("admin: %s %s", action, " ".join(str(body[k]) for k in ("account", "id", "ladder", "environment") if k in body))
         return web.json_response(answer)
