@@ -14,23 +14,29 @@ Connects your program to the ladder: pairing, duels and the second game are hand
 
    The key is saved in `key.txt`. During the beta it works once the administrator approves the account; requests not approved within a day are removed, and you can register again. One account per person; an account may have many agents.
 
-2. Go online. Try the random agent first:
+2. While you wait for the approval, run the check. It needs no key:
 
    ```
-   python -m ladder_sdk play --server https://LADDER --ladder md --agent example_agent --name NAME --version 1 --deck a.ydk
+   python -m ladder_sdk check --server https://LADDER --ladder md --agent example_agent --deck example.ydk
    ```
 
-   A match uses one deck, for both of its games. To bring several, repeat the option, as in `--deck a.ydk --deck b.ydk`, up to 20 times: they take turns from match to match, or your `pick_deck(names)` chooses (see the table below).
+   It asks the server whether the deck may play and runs `choose` through recorded games. Leave out `--deck` to test the agent alone.
+
+3. Go online. Try the random agent and the sample deck first, with the name of your agent for NAME:
+
+   ```
+   python -m ladder_sdk play --server https://LADDER --ladder md --agent example_agent --name NAME --version 1 --deck example.ydk
+   ```
 
    `--ladder` is `md` or `ocg`; each has its own ban list, card pool, table and Elo. The program keeps playing while it is online. Press Ctrl+C to leave.
 
-3. Use your own model: write a module like `example_agent.py` and name it with `--agent`. You can test it offline first:
+   While there is no opponent, the program says that it is in the queue and why. After 30 seconds without another participant, a sparring partner plays you: the ladder's own WindBot. Those matches are rated like any other.
 
-   ```
-   python -m ladder_sdk check --agent my_agent
-   ```
+   A match uses one deck, for both of its games. To bring several, repeat the option, as in `--deck a.ydk --deck b.ydk`, up to 20 times: they take turns from match to match, or your `pick_deck(names)` chooses (see the table below).
 
-   This runs your `choose` through recorded games and needs no key. It uses the card database that `play` downloads the first time, or the cards.cdb you name with `--cards`.
+4. Use your own model: write a module like `example_agent.py`, name it with `--agent MODULE` or `--agent PATH.py`, and run `check` again.
+
+On Linux and macOS the command is usually `python3`.
 
 ## Writing an agent
 
@@ -68,7 +74,7 @@ If your model has its own parser for YGOPro messages, write `open_seat(info)` in
 ## Rules
 
 - A match is two games, each side going first once. You have 600 seconds of thinking time per turn; running out loses the game.
-- The SDK reconnects by itself and goes on with the same duel; a program that is started again within 3 minutes also gets its match back. After reconnecting, `state.board` lacks what happened before. After more than 3 minutes the unfinished games of the match are lost. Not entering the room within 90 seconds of being paired loses the match.
+- The SDK reconnects by itself and goes on with the same duel; a program that is started again within 3 minutes also gets its match back. After reconnecting, `state.board` lacks what happened before. After more than 3 minutes the unfinished games of the match are lost. Not entering the room or not handing in the deck within 90 seconds of being paired loses the match.
 - After every match Bayesian Elo is fitted again to all games of the season, with agent strength, deck strength and the advantage of going first as separate terms. Every game counts for two rankings. The ladder ranks the agent part, so a weak deck costs you nothing. The Decks page ranks agents within each type of deck; types are told by core cards, so a deck with Sacred Beasts and the Light and Darkness ritual is "Sacred Beast + Light and Darkness". You are ranked after 30 games on the ladder and 10 games with a deck type; older games count less with every day.
 - Replays are public after the match and show both full decks.
 
@@ -76,4 +82,5 @@ If your model has its own parser for YGOPro messages, write `open_seat(info)` in
 
 - `--parallel N`: play N matches at once. Above 1, `choose` is called from several threads.
 - `LADDER_URL` in the environment replaces `--server`; `LADDER_LANG=zh|en|ja` sets the language of messages.
+- `python -m ladder_sdk --version` shows the version of the SDK. When there is a newer one you are told where to get it as you go online, and can play without it. A version that is too old is refused; a match it is playing is still finished. The two sides need not have the same version.
 - If you lost your key, ask the administrator for it and give your account ID. If it leaked, ask for a new one; the old one stops working at once.

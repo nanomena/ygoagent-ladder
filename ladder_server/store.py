@@ -97,6 +97,11 @@ class Store:
         self.db.executescript("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;" + SCHEMA)
         if "key_seed" not in {row["name"] for row in self.all("PRAGMA table_info(accounts)")}:
             self.db.execute("ALTER TABLE accounts ADD COLUMN key_seed TEXT NOT NULL DEFAULT ''")
+        if "sdk" not in {row["name"] for row in self.all("PRAGMA table_info(agents)")}:
+            self.db.execute("ALTER TABLE agents ADD COLUMN sdk TEXT NOT NULL DEFAULT ''")  # version it last went online with
+        if "sparring" not in {row["name"] for row in self.all("PRAGMA table_info(accounts)")}:
+            self.db.execute("ALTER TABLE accounts ADD COLUMN sparring INTEGER NOT NULL DEFAULT 0")  # the ladder's own agents, for when nobody else waits
+            self.db.execute("ALTER TABLE accounts ADD COLUMN told INTEGER NOT NULL DEFAULT 0")  # the administrator got a message about it
         self.secret = own_secret(Path(path).with_name("account.secret"))
 
     def all(self, sql, *values):
@@ -154,9 +159,9 @@ class Store:
         return self.db.execute("DELETE FROM accounts WHERE status='pending' AND created<?", (time.time() - EXPIRES,)).rowcount
 
     def set_account(self, number, **values):
-        """status: pending, active or disabled; internal: whether its agents may play each other."""
+        """status: pending, active or disabled; internal: whether its agents may play each other; sparring: see pairing."""
         for column in values:
-            if column not in ("status", "internal"):
+            if column not in ("status", "internal", "sparring", "told"):
                 raise KeyError(column)
             if not self.db.execute(f"UPDATE accounts SET {column}=? WHERE id=?", (values[column], number)).rowcount:
                 raise Refused("没有这个账号", "no such account", "このアカウントはありません")
@@ -219,7 +224,7 @@ class Store:
             self.db.execute("UPDATE seasons SET status='closed', closed=? WHERE id=? AND status='closing'", (now, season))
         return True
 
-    def enter(self, account, season, name, version, decks):
+    def enter(self, account, season, name, version, decks, sdk=""):
         """Register (or update) an agent version with its decks. decks: [{digest, name, icon, cards, kind: (key, names, icon)}]."""
         now = time.time()
         with self.transaction():
@@ -229,6 +234,7 @@ class Store:
             self.db.execute("INSERT OR IGNORE INTO agents(account, name, version, created) VALUES(?,?,?,?)",
                             (account, name, version, now))
             agent = self.one("SELECT id FROM agents WHERE name=? AND version=?", name, version)["id"]
+            self.db.execute("UPDATE agents SET sdk=? WHERE id=?", (sdk, agent))
             if not self.one("SELECT 1 FROM entries WHERE season=? AND agent=?", season, agent) and self.one(
                     "SELECT COUNT(*) AS n FROM entries e JOIN agents g ON g.id=e.agent WHERE e.season=? AND g.account=?", season, account)["n"] >= AGENTS:
                 raise Refused(f"一个账号每赛季最多 {AGENTS} 个 agent 版本", f"an account has at most {AGENTS} agent versions in a season",
@@ -271,7 +277,7 @@ class Store:
         return season["elo"] + (deck["elo"] - rating.CENTER if deck else 0)
 
     def entry(self, entry):
-        return self.one("SELECT e.*, g.name, g.version, g.account, c.internal, s.ladder, s.status AS season_status "
+        return self.one("SELECT e.*, g.name, g.version, g.account, c.internal, c.sparring, s.ladder, s.status AS season_status "
                         "FROM entries e JOIN agents g ON g.id=e.agent JOIN accounts c ON c.id=g.account "
                         "JOIN seasons s ON s.id=e.season WHERE e.id=?", entry)
 
@@ -353,6 +359,33 @@ class Store:
         with self.transaction():
             self._refit(season, time.time())
 
+    def annul(self, match):
+        """Void a finished match: its games no longer count, and the season is rated without them. Its replays are kept."""
+        with self.transaction():
+            row = self.match(match)
+            if not row or row["status"] != "done":
+                raise Refused("没有这场打完的比赛", "no such finished match", "終了したマッチの中にありません")
+            self._recount(row, -1)
+
+    def restore(self, match):
+        """Take back annul."""
+        with self.transaction():
+            row = self.match(match)
+            if not row or row["status"] != "void" or self.one("SELECT COUNT(*) AS n FROM games WHERE match=?", match)["n"] != GAMES:
+                raise Refused("这场比赛不能恢复", "this match cannot be restored", "このマッチは元に戻せません")
+            self._recount(row, 1)
+
+    def _recount(self, row, sign):
+        if self.one("SELECT status FROM seasons WHERE id=?", row["season"])["status"] == "closed":
+            raise Refused("这个赛季已经结束，成绩不能再改", "this season is over, its results are final", "このシーズンは終了しており、成績は変更できません")
+        self.db.execute("UPDATE matches SET status=?, void_reason=? WHERE id=?", ("done", None, row["id"]) if sign > 0 else ("void", "admin", row["id"]))
+        for side in "ab":
+            self.db.execute("UPDATE entries SET games=games+? WHERE id=?", (sign * GAMES, row[side]))
+        a, b = row["a"], row["b"]
+        self.db.execute("DELETE FROM scores WHERE season=? AND ((first=? AND second=?) OR (first=? AND second=?))", (row["season"], a, b, b, a))
+        self._count("m.status='done' AND ((m.a=? AND m.b=?) OR (m.a=? AND m.b=?))", a, b, b, a)
+        self._refit(row["season"], time.time())
+
     def _count(self, which, *values):
         """Add the games of these matches to the scores."""
         key = ("season", "first", "first_kind", "second", "second_kind")
@@ -394,6 +427,7 @@ class Store:
         fitted = rating.fit([(entries.index(entry), kinds.index(kind)) for entry, kind in combinations], totals)
         self.db.executemany("UPDATE entries SET elo=?, error=? WHERE id=?",
                             [(*value, entry) for value, entry in zip(fitted.agents, entries)])
+        self.db.execute("UPDATE entries SET elo=?, error=? WHERE season=? AND games=0", (rating.CENTER, rating.PRIOR, season))
         self.db.execute("DELETE FROM kind_ratings WHERE season=?", (season,))
         self.db.execute("DELETE FROM entry_ratings WHERE entry IN (SELECT id FROM entries WHERE season=?)", (season,))
         self.db.executemany("INSERT INTO kind_ratings VALUES(?,?,?,?)",

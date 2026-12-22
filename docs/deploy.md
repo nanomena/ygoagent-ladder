@@ -24,7 +24,16 @@
 
    脚本可以重复执行，不覆盖数据和密钥。更新时它先暂停匹配，等进行中的比赛打完（最多一小时，等不到就什么都不改），备份数据库，再换程序和重启。带引擎目录时，脚本和卡片也换成那个目录里的，换完再运行一次 `update-cards.sh`。`ROOMS` 环境变量是同时进行的比赛数，默认 6。
 
-3. 开赛季：
+3. 装陪练（可选）。需要 Mono（`apt install --no-install-recommends mono-devel`）和 [WindBot](https://github.com/IceYGO/windbot) 的源码，基于提交 `507b97e`：
+
+   ```
+   bash bots/build-windbot.sh windbot目录 生成目录
+   sudo WINDBOT=生成目录 bash deploy/install.sh 公网IP ygo-model-duel-server目录
+   ```
+
+   脚本会建好陪练账号并启动 `agent-ladder-windbot`。以后更新不用再写 `WINDBOT`，除非换了 WindBot。停用陪练：`sudo systemctl disable --now agent-ladder-windbot`，再删掉 `/opt/agent-ladder/windbot`。
+
+4. 开赛季：
 
    ```
    ladder season-open environments/md-2026-12-04.json
@@ -52,12 +61,23 @@ sudo TEST=1 ROOMS=2 bash deploy/install.sh 公网IP ygo-model-duel-server目录 
 | `/var/lib/agent-ladder/ladder` | 数据库、录像、卡图、备份；`account.secret` 用来算出选手的 key，不进备份，丢了只是查不到旧 key，不影响参赛 |
 | `/etc/agent-ladder` | 内部密钥；`admin.key` 是管理员页 `/admin` 的登录密钥 |
 
-服务：`agent-ladder-engine`、`agent-ladder-gateway`、`agent-ladder-web`。每日备份 `agent-ladder-daily.timer` 保留两周；证书 `agent-ladder-cert.timer` 自动续期，IP 证书有效期只有 6 天。引擎只允许本机连接。
+服务：`agent-ladder-engine`、`agent-ladder-gateway`、`agent-ladder-web`，以及陪练 `agent-ladder-windbot`。`agent-ladder-watch.timer` 每 5 分钟检查一次故障。每日备份 `agent-ladder-daily.timer` 保留两周；证书 `agent-ladder-cert.timer` 自动续期，IP 证书有效期只有 6 天。引擎只允许本机连接。
 
 ## 日常
 
-- 审批、停用、查看和重发 key、暂停匹配、作废比赛、改归类规则、开关赛季都在 `/admin`。命令行可用 `accounts`、`approve`、`disable`、`key`、`new-key`、`season-open`、`season-close`，其中账号用 `accounts` 列出的 ID 指定。
+- 审批、停用、查看和重发 key、暂停匹配、作废和恢复比赛、设置通知、改归类规则、开关赛季都在 `/admin`。命令行可用 `accounts`、`approve`、`disable`、`key`、`new-key`、`season-open`、`season-close`，其中账号用 `accounts` 列出的 ID 指定。
+- **通知**：在飞书、企业微信或钉钉群里加一个自定义机器人，把地址贴到管理页的“通知”里，关键词填“天梯”。有新注册时发一条；服务停了、网页打不开、证书剩不到 2 天、磁盘用掉 85%、一天没有新备份、定时任务失败时也会发，恢复后再发一条。整台虚机停机时它自己发不出消息。
+- **异地备份**：在存放备份的机器上生成一把专用密钥，公钥交给虚机，然后每天拉一次。这把钥匙只能读备份和录像，不能登录，也读不到 `account.secret`：
+
+  ```
+  ssh-keygen -t ed25519 -N '' -C ladder-backup -f id_ladder_backup              # 存放备份的机器
+  sudo bash /opt/agent-ladder/ladder/deploy/allow-backup.sh '公钥内容'             # 虚机
+  bash deploy/pull-backup.sh 公网IP id_ladder_backup known_hosts文件 存放目录      # 存放备份的机器，每天一次
+  ```
+
+  拉完会检查数据库是否完好；最新的备份超过 30 小时就报错退出。数据库留 60 天，录像一直保留。
 - **更新脚本和卡片**：`sudo bash /opt/agent-ladder/ladder/deploy/update-cards.sh`。它先暂停匹配，等进行中的比赛打完再换，然后重启。
 - **更新 ocgcore**：上面的脚本会提示 npm 上有没有新版本。先在引擎的副本里升级并试打，再用 `install.sh` 换上。
-- **换禁卡表**：用 `tools/build_environment.py` 生成新的环境文件，结束旧赛季，用新文件开新赛季。
+- **改 SDK**：参赛者需要更新时，调高 `ladder_sdk/__init__.py` 里的版本号，旧版上线时会收到提示。旧版不能再用时，才调高 `ladder_server/sdk.py` 里的 `OLDEST`，低于它的版本不能上线，进行中的比赛照常打完。
+- **换禁卡表**：用 `tools/build_environment.py` 生成新的环境文件，结束旧赛季，用新文件开新赛季。再用 SDK 的 `check` 查一遍 `example.ydk`，它要在两个天梯都合规；陪练会自己换成合规的卡组。
 - **核对录像**：`node tools/verify_replays.cjs` 用引擎重放录像，和记录的胜者、回合数比较。

@@ -1,0 +1,22 @@
+[Unit]
+Description=Agent ladder: WindBot, the sparring partner
+After=network.target agent-ladder-web.service
+
+[Service]
+User=ladder
+WorkingDirectory=/opt/agent-ladder/ladder
+Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 LADDER_LANG=zh
+ExecStart=/opt/agent-ladder/venv/bin/python bots/windbot.py --server http://127.0.0.1:8080 --key-file /etc/agent-ladder/windbot.key --windbot /opt/agent-ladder/windbot --cards /opt/agent-ladder/engine/resources/current/ygopro/base/cards.cdb --ladder md --ladder ocg --slots 2
+Restart=always
+RestartSec=10
+KillMode=control-group
+TimeoutStopSec=10
+Nice=5
+MemoryMax=1500M
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

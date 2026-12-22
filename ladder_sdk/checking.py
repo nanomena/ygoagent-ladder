@@ -23,9 +23,9 @@ class _Sink:
 
 def replay_recorded(module, cards):
     if not Path(cards).is_file():
-        raise SystemExit(say("没有卡片数据库。先用 play 上线一次，或用 --cards 指定 cards.cdb",
-                             "no card database yet: go online once with play, or name a cards.cdb with --cards", 
-                             "カードデータがありません。play で一度接続するか、--cards で cards.cdb を指定してください"))
+        raise SystemExit(say("没有卡片数据库。用 --server 写上天梯地址就会自动下载，也可以用 --cards 指定 cards.cdb",
+                             "no card database yet: name the ladder with --server to fetch it, or a cards.cdb with --cards", 
+                             "カードデータがありません。--server でラダーを指定すれば取得します。--cards で cards.cdb を指定することもできます"))
     pool = CardPool(cards)
     results, started = [], time.monotonic()
     for game in json.loads(gzip.decompress(RECORDED.read_bytes())):

@@ -137,6 +137,11 @@ def test_pairing():
     rng = random.Random(0)
     def w(slot, entry, account, elo=1500, games=0, internal=False, load=0):
         return pairing.Waiting(slot, entry, account, internal, elo, games, load)
+    spar = pairing.Waiting("spar", 9, 9, False, 1500, 0, sparring=True)
+    late = pairing.Waiting("late", 1, 1, False, 1500, 5, waited=pairing.PATIENCE)
+    assert pairing.choose([w("x", 1, 1), spar], {}, rng) is None  # another participant may still come
+    assert pairing.choose([late, spar], {}, rng) == ("late", "spar") and pairing.choose([spar, spar], {}, rng) is None
+    assert {frozenset(pairing.choose([late, spar, w("y", 2, 2)], {}, rng)) for _ in range(50)} == {frozenset(("late", "y"))}
     assert pairing.choose([], {}, rng) is None
     assert pairing.choose([w("x", 1, 1), w("y", 1, 1)], {}, rng) is None  # the same agent twice
     assert pairing.choose([w("x", 1, 1), w("y", 2, 1)], {}, rng) is None  # one account

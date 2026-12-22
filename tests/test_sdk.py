@@ -1,12 +1,18 @@
 import http.client
+import io
 import socket
 import struct
+import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from ladder_sdk import duel, lobby
+from ladder_sdk import __main__ as command, __version__, duel, lobby
 from ladder_sdk.slots import claim
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_a_refused_join_is_tried_again():
@@ -128,3 +134,55 @@ def test_network_trouble_is_waited_out(monkeypatch, tmp_path):
     answers += [TimeoutError(), "cards.cdb"]
     monkeypatch.setattr(ladder, "_card_database", call)
     assert ladder.card_database(tmp_path) == "cards.cdb" and len(slept) == 4
+
+
+def test_every_request_tells_the_version_of_the_sdk(monkeypatch):
+    seen = []
+    monkeypatch.setattr(lobby.urllib.request, "urlopen", lambda request, **_: seen.append(request.get_header("X-ladder-sdk")) or io.BytesIO(b"{}"))
+    lobby.Lobby("https://ladder", "key").call("/api/wait", {})
+    assert seen == [lobby.__version__]
+
+
+def test_the_command_line(tmp_path):
+    def run(*arguments):
+        done = subprocess.run([sys.executable, "-m", "ladder_sdk", *arguments], capture_output=True, text=True, cwd=ROOT,
+                              env={"LADDER_LANG": "en", "LADDER_CACHE": str(tmp_path), "PYTHONDONTWRITEBYTECODE": "1", "PATH": ""})
+        return done.returncode, done.stdout + done.stderr
+
+    assert run("--version") == (0, __version__ + "\n")
+    for arguments, words in ((("check", "--agent", "my_agent"), "there is no my_agent.py"), (("check",), "no card database yet"),
+                             (("check", "--deck", "x.ydk"), "--server and --ladder"),
+                             (("check", "--server", "http://x", "--ladder", "md", "--deck", "x.ydk"), "cannot read the deck x.ydk"),
+                             (("play", "--ladder", "md", "--name", "x", "--version", "1", "--deck", "x.ydk"), "--server")):
+        status, text = run(*arguments)
+        assert status and words in text and "Traceback" not in text
+
+
+def test_the_queue_is_explained_when_the_reason_changes(monkeypatch):
+    said, now = [], [1000.0]
+    monkeypatch.setattr(command, "log", said.append)
+    monkeypatch.setattr(command.time, "monotonic", lambda: now[0])
+    tell = command.Queue()
+    empty = {"waited": 25, "others": 0, "sparring": False, "playing": 0, "paused": False}
+    for step, queue in ((25, empty), (25, empty), (25, empty | {"paused": True}), (25, empty), (299, empty), (2, empty)):
+        tell(queue)
+        now[0] += step
+    assert len(said) == 4  # first, paused, no longer paused, and again after five minutes
+
+
+def test_check_tells_about_the_decks(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(command, "CACHE", tmp_path)
+    monkeypatch.setattr(command, "load", lambda name: None)
+    monkeypatch.setattr("ladder_sdk.checking.replay_recorded", lambda module, cards: (10, 0.1))
+    monkeypatch.setattr(lobby.Lobby, "card_database", lambda self, folder: "cards")
+    texts = {"zh": "不行", "en": "no good", "ja": "だめ"}
+    monkeypatch.setattr(lobby.Lobby, "check", lambda self, ladder, decks: {"decks": [
+        {"name": d["name"], "ok": d["name"] == "Blackwing", "kind": None, "problems": [] if d["name"] == "Blackwing" else [texts]} for d in decks]})
+    args = SimpleNamespace(server="http://x", ca_file=None, ladder="md", deck=[str(ROOT / "example.ydk")], agent="a", cards=None)
+    command.check(args)
+    (tmp_path / "bad.ydk").write_text("#main\n1\n")
+    args.deck.append(str(tmp_path / "bad.ydk"))
+    with pytest.raises(SystemExit):
+        command.check(args)
+    out = capsys.readouterr().out
+    assert any(text in out for text in texts.values()) and out.count("10") >= 2

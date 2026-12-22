@@ -10,6 +10,7 @@ import time
 import urllib.error
 import urllib.request
 
+from . import __version__
 from .text import LANGUAGE, say
 
 
@@ -23,7 +24,7 @@ class Lobby:
         self.context = ssl.create_default_context(cafile=ca_file) if self.url.startswith("https:") else None
 
     def _open(self, path, body=None, timeout=60):
-        headers = {"User-Agent": "ladder-sdk"}
+        headers = {"User-Agent": "ladder-sdk", "X-Ladder-SDK": __version__}
         if body is not None:
             headers["Content-Type"] = "application/json"
         if self.key:
@@ -63,6 +64,10 @@ class Lobby:
 
     def register(self, name, contact):
         return self.call("/api/register", {"name": name, "contact": contact})
+
+    def check(self, ladder, decks):
+        """Whether the decks may play. Needs no key."""
+        return self.patiently("/api/check", {"ladder": ladder, "decks": decks})
 
     def enter(self, ladder, agent, version, decks):
         return self.patiently("/api/enter", {"ladder": ladder, "agent": agent, "version": version, "decks": decks})

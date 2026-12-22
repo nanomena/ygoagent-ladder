@@ -14,7 +14,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 import pytest
 
-from ladder_server import app as service, decks, rating
+from ladder_server import app as service, decks, notify, pairing, rating, sdk, watch
 from ladder_server.store import Store
 
 KEY = "secret"
@@ -672,6 +672,245 @@ def test_a_database_from_before_keys_could_be_shown(tmp_path):
     key = store.new_key(1)
     assert Store(path).key(1) == key and store.account(key)["id"] == 1 and not store.account("ladder-old")
     assert (tmp_path / "account.secret").stat().st_mode & 0o777 == 0o600
+
+
+def test_sdk_versions(world, monkeypatch):
+    async def body(t):
+        a, b = await t.agent("A"), await t.agent("B")  # from before SDKs told their version
+        enter = {"ladder": "md", "agent": "A", "version": "1", "decks": [{"name": "d", "ydk": YDK}]}
+
+        async def go(url, body, version, agent=a):
+            answer = await t.client.post(url, json=body, headers={"Authorization": "Bearer " + agent["key"], "X-Ladder-SDK": version})
+            return answer.status, await answer.json()
+
+        def shown():
+            return t.store.one("SELECT sdk FROM agents WHERE name='A'")["sdk"]
+
+        assert (await t.get("/api/ladders"))["sdk"] == sdk.NEWEST and shown() == ""
+        assert (await t.post("/api/enter", enter, a["key"]))["update"] == sdk.NEWEST
+        for version, update in ((sdk.NEWEST, None), ("9999.0", None), ("1.0", sdk.NEWEST), ("0.10.2", sdk.NEWEST), ("<b>1.1</b>", sdk.NEWEST)):
+            status, answer = await go("/api/enter", enter, version)
+            assert (status, answer["update"], shown()) == (200, update, version if version[0] != "<" else "")
+        await go("/api/enter", enter, "1.0")
+        match = (await t.pair(a, b))[0]["id"]
+        await t.post("/api/admin/login", {"key": "admin-key"})
+        agents = {x["name"]: x["agents"] for x in (await t.get("/api/admin/overview"))["accounts"]}
+        assert agents == {"acc A": [{"name": "A 1", "sdk": "1.0", "old": True}], "acc B": [{"name": "B 1", "sdk": "", "old": True}]}
+        monkeypatch.setattr(sdk, "OLDEST", "1.1")
+        wait = {"entry": a["entry"], "slot": "s", "deck": a["deck"]}
+        assert (await go("/api/wait", wait, "1.0"))[1]["match"]["id"] == match  # still played to the end
+        t.store.void(match, "admin")
+        for url, body in (("/api/enter", enter), ("/api/wait", wait)):
+            for version in ("", "1.0"):
+                status, answer = await go(url, body, version)
+                assert status == 400 and "/files/sdk.zip" in answer["error"]["zh"] and sdk.NEWEST in answer["error"]["en"]
+        assert not t.ladder.waiting and (await go("/api/enter", enter, "1.1"))[0] == 200
+    scenario(world, body)
+
+
+async def finish(t, pair, winners):
+    match = (await t.pair(*pair))[0]["id"]
+    for number, winner in enumerate(winners, 1):
+        await t.event(match, number, winner, GOOD)
+    return match
+
+
+def test_a_finished_match_can_be_voided_and_restored(world):
+    async def body(t):
+        a, b, c = [await t.agent(name) for name in "ABC"]
+        act = lambda status=200, **what: t.post("/api/admin/act", what, status=status)
+        await t.post("/api/admin/login", {"key": "admin-key"})
+        season = t.store.season("md")["id"]
+
+        async def picture():
+            t.store.refit(season)
+            pages = [await t.get("/api/ladders/md" + page) for page in ("", "/decks", *(f"/agents/{x['entry']}" for x in (a, b, c)))]
+            for page in pages:
+                page.pop("latest", None)
+            return t.store.all("SELECT * FROM scores ORDER BY 1, 2, 3, 4, 5"), t.store.all("SELECT id, elo, error, games FROM entries ORDER BY id"), pages
+
+        await finish(t, (a, b), "aa")
+        before = await picture()
+        cheated = await finish(t, (b, a), "ba")
+        only = await finish(t, (a, c), "bb")
+        full = await picture()
+        await act(action="void", id=only)
+        assert t.store.one("SELECT elo, error, games FROM entries WHERE id=?", c["entry"]) == {"elo": rating.CENTER, "error": rating.PRIOR, "games": 0}
+        await act(action="void", id=cheated)
+        now = await picture()
+        assert now[0] == before[0] and [r["elo"] for r in now[1]] == pytest.approx([r["elo"] for r in before[1]]) and now[2][0]["matches"] == 1
+        assert [m["id"] for m in (await t.get("/api/ladders/md/matches"))["matches"]] == [1]
+        await t.get(f"/api/replays/{cheated}-1.yrp", 404)
+        seen = await t.get("/api/admin/overview")
+        assert [(m["id"], m["void_reason"], m["games"]) for m in seen["void"]] == [(only, "admin", 2), (cheated, "admin", 2)] and [m["id"] for m in seen["done"]] == [1]
+        await act(400, action="void", id=cheated)  # twice
+        await act(400, action="void", id=99)
+        for match in (cheated, only):
+            await act(action="restore", id=match)
+        assert await picture() == full
+        await act(400, action="restore", id=only)
+        running = (await t.pair(a, b))[0]["id"]
+        await t.event(running, 1, "a", GOOD)
+        await act(action="void", id=running)
+        await act(400, action="restore", id=running)  # it was never finished
+        t.store.close_season("md")
+        await t.ladder.seasons()
+        assert t.store.season("md")["status"] == "closed"
+        await act(400, action="void", id=only)
+    scenario(world, body)
+
+
+def test_the_queue_and_the_sparring_partner(world, monkeypatch):
+    monkeypatch.setattr(service, "WAIT", 1.5)
+    monkeypatch.setattr(pairing, "PATIENCE", 2)
+
+    async def body(t):
+        a, spar = await t.agent("A"), await t.agent("Bot")
+        t.store.db.execute("UPDATE accounts SET sparring=1 WHERE name='acc Bot'")
+        answer = await t.wait(a)
+        assert answer == {"match": None, "season": "open", "queue": {"waited": 1, "others": 0, "sparring": False, "playing": 0, "paused": False}} \
+            or answer["queue"]["waited"] == 2
+        bot = asyncio.create_task(t.wait(spar))
+        t.ladder.set_switch("PAUSE", True)
+        answer = await t.wait(a)
+        assert answer["queue"]["sparring"] and answer["queue"]["paused"] and answer["queue"]["waited"] >= 2 and answer["queue"]["others"] == 0
+        await bot
+        t.ladder.set_switch("PAUSE", False)
+        one, two = await t.pair(a, spar)  # it waited long enough
+        assert one["id"] == two["id"]
+        views = await t.get("/api/ladders/md")
+        assert {x["name"]: x["sparring"] for x in views["agents"]} in ({}, {"A": 0, "Bot": 1})
+        t.store.void(one["id"], "admin")
+        monkeypatch.setattr(service, "AWAY", 0.2)
+        await asyncio.sleep(0.5)
+        answers = await t.wait(a), await t.wait(spar)  # it left the queue meanwhile, so it starts again at zero
+        assert answers[0]["match"] is None and answers[0]["queue"]["waited"] <= 2
+        b = await t.agent("B")
+        t.ladder.set_switch("PAUSE", True)
+        waits = await asyncio.gather(t.wait(a), t.wait(b), t.wait(spar))
+        assert [x["queue"]["others"] for x in waits] == [1, 1, 2]
+    scenario(world, body)
+
+
+def test_decks_are_checked_for_anybody(world):
+    async def body(t):
+        bad = YDK.replace("#main\n", "#main\n15\n")
+        answer = await t.post("/api/check", {"ladder": "md", "decks": [{"name": "good", "ydk": YDK}, {"name": "bad", "ydk": bad}, {"name": "icon", "ydk": YDK, "icon": 16}]})
+        assert [(d["name"], d["ok"], len(d["problems"])) for d in answer["decks"]] == [("good", True, 0), ("bad", False, 1), ("icon", False, 1)]
+        assert answer["decks"][0]["kind"]["en"] == "One" and set(answer["decks"][1]["problems"][0]) == {"zh", "en", "ja"} and answer["environment"] == "md-1"
+        await t.post("/api/check", {"ladder": "md", "decks": []}, status=400)
+        await t.post("/api/check", {"ladder": "none", "decks": [{"name": "good", "ydk": YDK}]}, status=400)
+        assert not t.store.all("SELECT * FROM decks")
+    scenario(world, body)
+
+
+def test_messages_to_the_administrator(world, monkeypatch):
+    async def body(t):
+        sent, broken = [], []
+
+        def send(url, text):
+            if broken:
+                raise decks.Refused("坏了", "broken", "故障")
+            sent.append((url, text))
+
+        monkeypatch.setattr(notify, "send", send)
+        act = lambda status=200, **what: t.post("/api/admin/act", what, status=status)
+        await t.post("/api/admin/login", {"key": "admin-key"})
+        register = lambda name: t.post("/api/register", {"name": name, "contact": "secret contact " + name})
+        await register("C")
+        await t.ladder.announce()
+        assert not sent  # no robot yet
+        broken.append(1)
+        await act(400, action="robot", url="https://open.feishu.cn/hook/token")
+        assert notify.address(t.ladder.data) is None
+        broken.clear()
+        await act(action="robot", url="https://open.feishu.cn/hook/token")
+        assert (t.path / "data/notify.json").stat().st_mode & 0o777 == 0o600 and len(sent) == 1
+        await register("D")
+        await t.ladder.announce()
+        await t.ladder.announce()
+        assert len(sent) == 2 and "C、D" in sent[1][1] and "https://h/admin" in sent[1][1] and "contact" not in sent[1][1]
+        await register("E")
+        broken.append(1)
+        await t.ladder.announce()
+        broken.clear()
+        await t.ladder.announce()  # quiet for a while after a failure
+        assert len(sent) == 2
+        t.ladder.quiet_until = 0
+        await t.ladder.announce()
+        assert "E" in sent[2][1] and "C" not in sent[2][1]
+        (t.path / "data/faults.json").write_text(json.dumps({"disk": "磁盘"}))
+        seen = await t.get("/api/admin/overview")
+        assert seen["robot"] == "open.feishu.cn" and "token" not in json.dumps(seen) and seen["faults"] == ["磁盘"]
+        await act(action="robot-off")
+        assert (await t.get("/api/admin/overview"))["robot"] == ""
+    scenario(world, body)
+
+
+def test_each_robot_gets_its_own_form(monkeypatch):
+    calls, answers = [], []
+
+    def urlopen(request, timeout):
+        calls.append((request.full_url, json.loads(request.data)))
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return io.BytesIO(answer)
+
+    monkeypatch.setattr(notify.urllib.request, "urlopen", urlopen)
+    for url, reply, form in (("https://open.feishu.cn/open-apis/bot/v2/hook/x", b'{"code":0}', {"msg_type": "text", "content": {"text": "Agent 天梯：hi"}}),
+                             ("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=x", b'{"errcode":0,"errmsg":"ok"}', {"msgtype": "text", "text": {"content": "Agent 天梯：hi"}}),
+                             ("https://oapi.dingtalk.com/robot/send?access_token=x", b'{"errcode":0}', {"msgtype": "text", "text": {"content": "Agent 天梯：hi"}}),
+                             ("https://example.org/hook", b"ok", {"text": "Agent 天梯：hi"})):
+        answers.append(reply)
+        notify.send(url, "hi")
+        assert calls.pop() == (url, form)
+    for answer in (b'{"code":19024,"msg":"Key Words Not Found"}', b'{"errcode":93000,"errmsg":"invalid webhook url"}', OSError("https://secret")):
+        answers.append(answer)
+        with pytest.raises(decks.Refused) as problem:
+            notify.send("https://open.feishu.cn/secret", "hi")
+        assert "secret" not in str(problem.value.text)
+    with pytest.raises(decks.Refused):
+        notify.send("http://127.0.0.1/", "hi")
+
+
+def test_faults_are_told_once_and_when_they_are_over(tmp_path, monkeypatch, capsys):
+    looks, sent, slept = [], [], []
+    monkeypatch.setattr(watch, "look", lambda *_: looks.pop(0))
+    monkeypatch.setattr(notify, "send", lambda url, text: sent.append(text))
+    notify.set_address(tmp_path, "https://robot")
+    run = lambda: watch.run(tmp_path, "", "", [], [], slept.append)
+    disk, engine = {"disk": "磁盘"}, {"engine": "引擎"}
+    looks += [engine, {}]  # only a restart
+    run()
+    assert not sent and len(slept) == 1 and watch.known(tmp_path) == {}
+    looks += [disk | engine, disk]
+    run()
+    assert len(sent) == 1 and "故障：磁盘" in sent[0] and "引擎" not in sent[0]
+    looks += [disk]
+    run()
+    assert len(sent) == 1 and len(slept) == 2
+    looks += [{}]
+    run()
+    assert "已恢复：磁盘" in sent[1] and watch.known(tmp_path) == {}
+    monkeypatch.setattr(notify, "send", lambda url, text: (_ for _ in ()).throw(decks.Refused("x", "x", "x")))
+    looks += [disk, disk]
+    with pytest.raises(decks.Refused):
+        run()
+    assert watch.known(tmp_path) == {}  # so the next look tells it again
+
+
+def test_what_counts_as_a_fault(tmp_path, monkeypatch):
+    states = {"web": "active", "engine": "failed", "cert": "failed", "daily": "inactive"}
+    monkeypatch.setattr(watch, "_state", states.get)
+    monkeypatch.setattr(watch, "certificate_left", lambda host: 3600)
+    monkeypatch.setattr(watch.urllib.request, "urlopen", lambda *_, **__: io.BytesIO(b"{}"))
+    (tmp_path / "backups").mkdir()
+    (tmp_path / "account.secret").touch()
+    look = lambda: set(watch.look(tmp_path, "http://x", "h", ["web", "engine"], ["cert", "daily"])) - {"disk"}
+    assert look() == {"engine", "cert", "certificate"}
+    monkeypatch.setattr(watch, "BACKUP", -1)
+    assert "backup" in look()
 
 
 def test_admin(world):

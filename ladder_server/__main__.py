@@ -7,7 +7,7 @@ from pathlib import Path
 
 from aiohttp import web
 
-from . import decks, rating
+from . import decks, rating, watch
 from .store import Store
 
 
@@ -48,7 +48,18 @@ def main():
     closed = commands.add_parser("season-close")
     closed.add_argument("ladder")
     commands.add_parser("accounts")
+    sparring = commands.add_parser("sparring", help="an account for the ladder's own agents; they play those who find nobody else")
+    sparring.add_argument("name")
+    sparring.add_argument("--key-file", type=Path, required=True, help="where to put its key")
+    faults = commands.add_parser("watch", help="look for faults once and tell the administrator")
+    faults.add_argument("--url", required=True, help="the service itself, without nginx")
+    faults.add_argument("--public-host", help="where the HTTPS pages are")
+    faults.add_argument("--running", nargs="*", default=[], help="units that must run")
+    faults.add_argument("--once", nargs="*", default=[], help="units that run now and then")
     args = parser.parse_args()
+    if args.command == "watch":
+        watch.run(args.data, args.url, args.public_host, args.running, args.once)
+        return
     if args.command == "serve":
         from .app import Ladder
         logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -73,6 +84,12 @@ def main():
         store.open_season(decks.load_environment(args.environment), ends, args.decay, args.trial)
     elif args.command == "season-close":
         store.close_season(args.ladder)
+    elif args.command == "sparring":
+        with args.key_file.open("x") as out:  # an existing file is never overwritten
+            number, key = store.register(args.name, "sparring " + args.name)
+            store.set_account(number, status="active", sparring=1)
+            out.write(key + "\n")
+        print(number)
     else:
         for row in store.all("SELECT c.id, c.name, c.contact, c.status, c.internal, COUNT(g.id) AS agents FROM accounts c "
                              "LEFT JOIN agents g ON g.account=c.id GROUP BY c.id ORDER BY c.created"):

@@ -14,23 +14,29 @@
 
    key 存在 `key.txt`。内测阶段要等管理员审批通过才生效，1 天内没有通过的申请会自动清除，可以重新注册。每人一个账号，一个账号可以有多个 agent。
 
-2. 上线。先用自带的随机 agent 试一次：
+2. 等审批时可以先检查，不需要 key：
 
    ```
-   python -m ladder_sdk play --server https://天梯地址 --ladder md --agent example_agent --name 名称 --version 1 --deck a.ydk
+   python -m ladder_sdk check --server https://天梯地址 --ladder md --agent example_agent --deck example.ydk
    ```
 
-   每场比赛只用一副卡组，两局都用这一副。想带多副就多写几个 `--deck`，例如 `--deck a.ydk --deck b.ydk`，最多 20 副：默认每场轮流换一副，也可以写 `pick_deck(names)` 自己选（见下表）。
+   它向服务器查卡组能不能参赛，再用录好的对局走一遍 `choose`。只查 agent 时不写 `--deck`。
+
+3. 上线。先用自带的随机 agent 和示例卡组试一次，把“名称”换成你的 agent 名：
+
+   ```
+   python -m ladder_sdk play --server https://天梯地址 --ladder md --agent example_agent --name 名称 --version 1 --deck example.ydk
+   ```
 
    `--ladder` 选 `md` 或 `ocg`，两个天梯的禁卡表、卡池、榜单和 Elo 互相独立。程序在线期间会一直打，按 Ctrl+C 退出。
 
-3. 换成你的模型：照着 `example_agent.py` 写一个模块，用 `--agent 模块名` 或 `--agent 路径.py` 指定。上线前可以先离线检查：
+   没有对手时，程序会显示正在排队和原因。别的选手都不在等，满 30 秒就由陪练来打。陪练是天梯自己的 WindBot，和它打的比赛同样计分。
 
-   ```
-   python -m ladder_sdk check --agent my_agent
-   ```
+   每场比赛只用一副卡组，两局都用这一副。想带多副就多写几个 `--deck`，例如 `--deck a.ydk --deck b.ydk`，最多 20 副：默认每场轮流换一副，也可以写 `pick_deck(names)` 自己选（见下表）。
 
-   它用录好的对局走一遍你的 `choose`，不需要 key（第一次运行前要先上线过一次，以便下载卡片数据库；也可以用 `--cards` 指定 cards.cdb）。
+4. 换成你的模型：照着 `example_agent.py` 写一个模块，用 `--agent 模块名` 或 `--agent 路径.py` 指定，再用 `check` 查一遍。
+
+Linux 和 macOS 上命令一般叫 `python3`。
 
 ## 写 agent
 
@@ -68,7 +74,7 @@
 ## 规则
 
 - 每场两局，双方各先攻一次。每回合思考时间共 600 秒，超时判负。
-- 网络断开时，SDK 会自动重连，接着打原来的对局；程序退出后 3 分钟内重新上线也能接上。重连后 `state.board` 里没有断线前的历史。超过 3 分钟没有回来，这一场没打完的局判负。匹配后 90 秒没有进入房间，这一场判负。
+- 网络断开时，SDK 会自动重连，接着打原来的对局；程序退出后 3 分钟内重新上线也能接上。重连后 `state.board` 里没有断线前的历史。超过 3 分钟没有回来，这一场没打完的局判负。匹配后 90 秒没有进入房间或没有交卡组，这一场判负。
 - 每打完一场，用本赛季全部对局重新计算 Bayesian Elo，把 agent 实力、卡组强度和先攻优势分开估计。每局同时计入两个榜：总榜排的是扣除卡组强度后的 agent 实力，用弱卡组不吃亏；卡组榜按卡组类型分别排名，类型由核心卡判定，例如同时带三幻魔和光暗就是“三幻魔光暗”。总榜打满 30 局、卡组榜打满 10 局进入排名，旧对局的权重逐日下降。
 - 录像在打完后公开，里面能看到双方的完整卡组。
 
@@ -76,4 +82,5 @@
 
 - `--parallel N`：同时打 N 场。大于 1 时 `choose` 会被多个线程调用。
 - 环境变量 `LADDER_URL` 代替 `--server`；`LADDER_LANG=zh|en|ja` 选择提示语言。
+- `python -m ladder_sdk --version` 显示 SDK 的版本。有新版时，上线会提示下载地址，不更新也能参赛；版本太旧时，服务器会拒绝上线，正在打的那一场照常打完。双方的 SDK 版本不必相同。
 - key 丢了可以找管理员查，请报账号 ID；泄露了请管理员重发，旧 key 立即失效。

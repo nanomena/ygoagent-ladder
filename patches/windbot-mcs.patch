@@ -1,0 +1,28 @@
+diff --git a/Game/AI/Decks/ThunderDragonExecutor.cs b/Game/AI/Decks/ThunderDragonExecutor.cs
+index d5bef33..0a7c7d0 100644
+--- a/Game/AI/Decks/ThunderDragonExecutor.cs
++++ b/Game/AI/Decks/ThunderDragonExecutor.cs
+@@ -492,7 +492,10 @@ namespace WindBot.Game.AI.Decks
+                          || (copy_cards[i].Id == CardId.ThunderDragonmatrix && HasInZoneNoActivate(CardId.ThunderDragonmatrix, CardLocation.MonsterZone)))
+                     {
+                         if (i <= 0) continue;
+-                        (copy_cards[i], copy_cards[0]) = (copy_cards[0], copy_cards[i]);
++                        // mcs 6.8 cannot deconstruct-assign into indexers; explicit swap.
++                        ClientCard swap_tmp = copy_cards[i];
++                        copy_cards[i] = copy_cards[0];
++                        copy_cards[0] = swap_tmp;
+                     }
+                 }
+                 return Util.CheckSelectCount(copy_cards, cards, min, max);
+@@ -1320,7 +1323,10 @@ namespace WindBot.Game.AI.Decks
+                     {
+                         if (i > 0)
+                         {
+-                            (link_materials[i], link_materials[0]) = (link_materials[0], link_materials[i]);
++                            // mcs 6.8 cannot deconstruct-assign into indexers; explicit swap.
++                            ClientCard swap_tmp = link_materials[i];
++                            link_materials[i] = link_materials[0];
++                            link_materials[0] = swap_tmp;
+                         }
+                         index = i;
+                         break;

@@ -13,6 +13,7 @@ import time
 
 from aiohttp import ClientError, web
 
+from . import notify, sdk, watch
 from .decks import Refused
 
 LOG = logging.getLogger("ladder")
@@ -98,15 +99,15 @@ class Admin:
                    "(SELECT COUNT(*) FROM games g WHERE g.match=m.id) AS games FROM matches m JOIN seasons s ON s.id=m.season "
                    "JOIN entries ea ON ea.id=m.a JOIN entries eb ON eb.id=m.b JOIN agents ga ON ga.id=ea.agent "
                    "JOIN agents gb ON gb.id=eb.agent WHERE m.status=? ORDER BY m.id DESC LIMIT ?")
-        accounts = self.store.all("SELECT id, name, contact, origin, internal, status, created FROM accounts ORDER BY status!='pending', created")
+        accounts = self.store.all("SELECT id, name, contact, origin, internal, sparring, status, created FROM accounts ORDER BY status!='pending', created")
         shared = {}
         for account in accounts:
             shared.setdefault(account["origin"], []).append(account["name"])
         for account in accounts:
             origin = account.pop("origin")
             account["same_network"] = [name for name in shared[origin] if name != account["name"]] if origin else []
-            account["agents"] = [f"{r['name']} {r['version']}" for r in self.store.all(
-                "SELECT name, version FROM agents WHERE account=? ORDER BY id", account["id"])]
+            account["agents"] = [{"name": f"{r['name']} {r['version']}", "sdk": r["sdk"], "old": sdk.older(r["sdk"], sdk.NEWEST)} for r in self.store.all(
+                "SELECT name, version, sdk FROM agents WHERE account=? ORDER BY id", account["id"])]
         environments = [{"id": e.id, "ladder": e.ladder, "effective": e.effective, "pool": len(e.pool), "limits": len(e.limits),
                          "no_script": len(e.no_script)} for e in self.ladder.environments.values()]
         return web.json_response({
@@ -114,7 +115,8 @@ class Admin:
             "paused": self.ladder.switch("PAUSE"), "auto_approve": self.ladder.switch("AUTO_APPROVE"), "rooms": self.ladder.config["max_rooms"], "machine": self.machine(),
             "waiting": [{"ladder": entry["ladder"], "agent": f"{entry['name']} {entry['version']}", "deck": deck["name"]}
                         for entry, deck, *_ in self.ladder.waiting.values()],
-            "playing": self.store.all(matches, "playing", 100), "void": self.store.all(matches, "void", 30),
+            "playing": self.store.all(matches, "playing", 100), "done": self.store.all(matches, "done", 10), "void": self.store.all(matches, "void", 30),
+            "robot": notify.host(notify.address(self.ladder.data) or ""), "faults": list(watch.known(self.ladder.data).values()),
             "accounts": accounts,
             "seasons": self.store.all("SELECT s.ladder, s.number, s.environment, s.status, s.started, s.ends, s.decay, "
                                       "(SELECT COUNT(*) FROM matches m WHERE m.season=s.id AND m.status='done') AS matches, "
@@ -143,6 +145,16 @@ class Admin:
             match = self.store.match(int(body["id"]))
             if match and match["status"] == "playing":
                 await self.ladder.void(match, "admin")
+            else:
+                self.store.annul(int(body["id"]))
+        elif action == "restore":
+            self.store.restore(int(body["id"]))
+        elif action == "robot":  # kept only if it takes a message
+            url = str(body["url"]).strip()
+            await asyncio.to_thread(notify.send, url, "通知已接通。有新注册或故障时会发到这里。")
+            notify.set_address(self.ladder.data, url)
+        elif action == "robot-off":
+            notify.set_address(self.ladder.data, None)
         elif action in ("pause", "resume"):
             self.ladder.set_switch("PAUSE", action == "pause")
         elif action in ("approve-all", "approve-each"):

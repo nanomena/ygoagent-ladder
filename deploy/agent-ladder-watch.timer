@@ -1,0 +1,9 @@
+[Unit]
+Description=Agent ladder: look for faults, every five minutes
+
+[Timer]
+OnCalendar=*-*-* *:02/5
+RandomizedDelaySec=20
+
+[Install]
+WantedBy=timers.target

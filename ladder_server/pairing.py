@@ -3,6 +3,8 @@
 from dataclasses import dataclass
 import math
 
+PATIENCE = 30  # seconds an agent waits for another participant before it plays the ladder's own sparring partner
+
 
 @dataclass(frozen=True)
 class Waiting:
@@ -13,15 +15,19 @@ class Waiting:
     rating: float
     games: int
     load: int = 0  # matches this entry is playing now
+    sparring: bool = False  # one of the ladder's own agents: it plays those who find nobody else, and never another of its kind
+    waited: float = 0
 
 
 def choose(waiting, pair_games, rng):
     """(slot, slot) or None. The agent with the fewest games goes first; its opponent is likely to be close
     in rating, with a floor so that distant agents still meet and the season stays connected."""
-    order = sorted(waiting, key=lambda w: (w.games + 2 * w.load, rng.random()))
+    order = sorted((w for w in waiting if not w.sparring), key=lambda w: (w.games + 2 * w.load, rng.random()))
     for one in order:
         others = [w for w in order if w.entry != one.entry
                   and (w.account != one.account or (one.internal and w.internal))]
+        if not others and one.waited >= PATIENCE:
+            others = [w for w in waiting if w.sparring]
         if not others:
             continue
         weights = [(math.exp(-((one.rating - w.rating) / 200) ** 2) + 0.1)

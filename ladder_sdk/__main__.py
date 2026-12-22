@@ -11,9 +11,10 @@ import threading
 import time
 import traceback
 
+from . import __version__
 from .lobby import Lobby, LobbyError
 from .slots import claim
-from .text import say
+from .text import LANGUAGE, say
 
 SERVER = os.environ.get("LADDER_URL", "")
 CACHE = Path(os.environ.get("LADDER_CACHE", Path.home() / ".cache" / "ladder_sdk"))
@@ -26,7 +27,10 @@ def log(text):
 def read_decks(paths):
     decks = []
     for path in map(Path, paths):
-        text = path.read_text(encoding="utf-8-sig")
+        try:
+            text = path.read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeDecodeError) as problem:
+            raise SystemExit(say(f"读不了卡组文件 {path}：{problem}", f"cannot read the deck {path}: {problem}", f"デッキ {path} を読めません：{problem}"))
         icon = next((int(line.split(":", 1)[1]) for line in text.splitlines()
                      if line.lower().startswith("#icon:") and line.split(":", 1)[1].strip().isdigit()), None)
         name = next((line.split(":", 1)[1].strip() for line in text.splitlines() if line.lower().startswith("#name:")), path.stem)
@@ -39,7 +43,15 @@ def load(name):
     path = Path(name)
     folder, module = (path.resolve().parent, path.stem) if path.suffix == ".py" else (os.getcwd(), name)
     sys.path.insert(0, str(folder))
-    module = importlib.import_module(module)
+    wanted = module
+    try:
+        module = importlib.import_module(module)
+    except ModuleNotFoundError as problem:
+        if problem.name != wanted:  # something the agent itself imports
+            raise
+        raise SystemExit(say(f"{folder} 里没有 {wanted}.py。--agent 写你的模块名，先试跑可以用自带的 example_agent",
+                             f"there is no {wanted}.py in {folder}. --agent names your module; example_agent comes with the SDK",
+                             f"{folder} に {wanted}.py がありません。--agent には自分のモジュール名を書きます。example_agent は付属しています")) from None
     if not callable(getattr(module, "choose", None)) and not callable(getattr(module, "open_seat", None)):
         raise SystemExit(say(f"{name} 里没有 choose(state) 函数", f"{name} has no choose(state) function", f"{name} に choose(state) 関数がありません"))
     return module
@@ -60,9 +72,34 @@ class Picker:
         return self.decks[index]["digest"]
 
 
+class Queue:
+    """Says why no match comes: at the first answer, whenever the reason changes, and every five minutes."""
+
+    def __init__(self):
+        self.said, self.until = None, 0
+
+    def __call__(self, queue):
+        reason = queue["paused"], bool(queue["others"]), queue["sparring"]
+        if reason == self.said and time.monotonic() < self.until:
+            return
+        self.said, self.until = reason, time.monotonic() + 300
+        waited, playing = queue["waited"], queue["playing"]
+        waited = say(f"{waited} 秒", f"{waited} s", f"{waited} 秒") if waited < 60 else say(f"{waited // 60} 分钟", f"{waited // 60} min", f"{waited // 60} 分")
+        if queue["paused"]:
+            why = "管理员暂停了匹配，恢复后自动开始", "matchmaking is paused by the administrator and will go on by itself", "管理者がマッチングを一時停止しています。再開後、自動で始まります"
+        elif queue["others"]:
+            why = f"另有 {queue['others']} 个 agent 在等，正在安排房间", f"{queue['others']} more waiting, a room comes next", f"ほかに {queue['others']} 体が待機中です。ルームを準備しています"
+        elif queue["sparring"]:
+            why = "没有别的选手在等，马上由陪练来打", "no other participant is waiting, a sparring partner comes next", "ほかの参加者がいないため、まもなく練習相手と対戦します"
+        else:
+            why = "没有别的选手在等，保持在线，有人上线就开打", "no other participant is waiting; stay online and you play when one comes", "ほかの参加者がいません。このまま待てば、参加者が来たときに始まります"
+        log(say(f"排队中（已等 {waited}，{playing} 场在打）：{why[0]}", f"in the queue ({waited}, {playing} matches being played): {why[1]}",
+                f"待機中（{waited}経過、対戦中 {playing} マッチ）：{why[2]}"))
+
+
 def run_slot(lobby, args, entry, picker, module, cards, slot, stop):
     from .duel import Match
-    failures, last, done, wanted = 0, None, None, picker()
+    failures, last, done, wanted, tell = 0, None, None, picker(), Queue()
     while not stop.is_set():
         try:
             answer = lobby.wait(entry, slot, wanted, done)
@@ -75,9 +112,11 @@ def run_slot(lobby, args, entry, picker, module, cards, slot, stop):
             if answer.get("season", "open") != "open":
                 log(say("赛季已结束", "the season is over", "シーズンは終了しました"))
                 return
+            if "queue" in answer:
+                tell(answer["queue"])
             continue
         if match["id"] != last:
-            failures, last = 0, match["id"]
+            failures, last, tell = 0, match["id"], Queue()
             log(say(f"第 {match['id']} 场，使用 {match['deck']['name']}", f"match {match['id']} with {match['deck']['name']}", 
                     f"第 {match['id']} マッチ、使用デッキ {match['deck']['name']}"))
         def finished(result, number=match["id"]):
@@ -115,6 +154,11 @@ def play(args):
     log(say(f"已报名 {args.ladder} {season}：{args.name} {args.version}，卡组 {names}",
             f"entered {args.ladder} {season}: {args.name} {args.version}, decks {names}",
             f"{args.ladder} {season}に参加しました：{args.name} {args.version}、デッキ {names}"))
+    newest = entered.get("update")
+    if newest:
+        log(say(f"SDK 有新版 {newest}，现在用的是 {__version__}，可以继续比赛。下载：{lobby.url}/files/sdk.zip",
+                f"SDK {newest} is out, this is {__version__}; you can go on playing. Download: {lobby.url}/files/sdk.zip",
+                f"SDK {newest} が公開されています（使用中は {__version__}）。このまま参加できます。ダウンロード：{lobby.url}/files/sdk.zip"))
     cards = CardPool(lobby.card_database(CACHE))
     picker, stop = Picker(module, entered["decks"]), threading.Event()
     slots = [claim(CACHE / "slots", entered["entry"]) for _ in range(args.parallel)]
@@ -132,17 +176,34 @@ def play(args):
 
 
 def check(args):
-    """Replay recorded games through the agent, without the network."""
+    """Ask the server whether the decks may play, and replay recorded games through the agent. Needs no account."""
     from .checking import replay_recorded
+    lobby = Lobby(args.server, ca_file=args.ca_file) if args.server else None
+    refused = False
+    if args.deck:
+        if not lobby or not args.ladder:
+            raise SystemExit(say("检查卡组要写 --server 和 --ladder", "checking decks needs --server and --ladder", "デッキの確認には --server と --ladder が必要です"))
+        answer = lobby.check(args.ladder, read_decks(args.deck))
+        for deck in answer["decks"]:
+            refused |= not deck["ok"]
+            kind = (deck["kind"] or {}).get(LANGUAGE, "")
+            print(say(f"卡组 {deck['name']}（{kind}）：可以参赛", f"deck {deck['name']} ({kind}): may play", f"デッキ {deck['name']}（{kind}）：参加できます") if deck["ok"] else
+                  say(f"卡组 {deck['name']}：不合规", f"deck {deck['name']}: may not play", f"デッキ {deck['name']}：参加できません"))
+            for problem in deck["problems"]:
+                print("  " + problem[LANGUAGE])
     module = load(args.agent)
-    decisions, seconds = replay_recorded(module, args.cards or CACHE / "cards.cdb")
+    cards = args.cards or (lobby.card_database(CACHE) if lobby else CACHE / "cards.cdb")
+    decisions, seconds = replay_recorded(module, cards)
     average = f"{seconds / max(1, decisions) * 1000:.1f}"
     print(say(f"通过：{decisions} 次决策，平均每次 {average} 毫秒", f"passed: {decisions} decisions, {average} ms each", 
               f"合格：{decisions} 回の選択、平均 {average} ミリ秒"))
+    if refused:
+        raise SystemExit(1)
 
 
 def main():
     parser = argparse.ArgumentParser(prog="ladder_sdk", description=say("Agent 天梯 SDK", "Agent ladder SDK", "エージェントラダー SDK"))
+    parser.add_argument("--version", action="version", version=__version__)
     commands = parser.add_subparsers(dest="command", required=True)
     register = commands.add_parser("register", help=say("注册账号并取得 key", "register an account and get its key", "アカウントを登録してキーを受け取る"))
     register.add_argument("--account", required=True, help=say("账号名，也是榜上显示的选手名", "account name, shown in public as the player", "アカウント名。選手名として公開されます"))
@@ -151,7 +212,9 @@ def main():
     register.add_argument("--key-file", default="key.txt")
     tested = commands.add_parser("check", help=say("用录制的对局在本地检查 agent", "test the agent offline on recorded games", "記録したデュエルでエージェントを確認する"))
     tested.add_argument("--agent", default="example_agent")
-    tested.add_argument("--cards", type=Path)
+    tested.add_argument("--cards", type=Path, help=say("cards.cdb 文件，不写就从天梯下载", "a cards.cdb; otherwise it is fetched from the ladder", "cards.cdb のファイル。省略するとラダーから取得します"))
+    tested.add_argument("--ladder", choices=["md", "ocg"], help=say("检查卡组时，按哪个天梯的规则", "whose rules the decks are checked by", "デッキをどのラダーの規則で確認するか"))
+    tested.add_argument("--deck", action="append", help=say("顺便检查 .ydk 卡组能否参赛，可重复", "also check whether a .ydk deck may play, may be repeated", ".ydk デッキが参加できるかも確認する。複数指定可"))
     online = commands.add_parser("play", help=say("上线参赛", "go online and play", "オンラインで参加する"))
     online.add_argument("--agent", default="example_agent", help=say("含有 choose(state) 的模块名或 .py 文件", "module or .py file with choose(state)", "choose(state) のあるモジュール名または .py ファイル"))
     online.add_argument("--name", required=True, help=say("榜上显示的名称", "name shown on the ladder", "順位表に出る名前"))
@@ -161,8 +224,8 @@ def main():
     online.add_argument("--key-file", default="key.txt")
     online.add_argument("--parallel", type=int, default=1, help=say("同时打几场；大于 1 时 choose 会被多个线程调用", "matches at once; above 1, choose is called from several threads", 
                         "同時に行うマッチ数。2 以上では choose が複数スレッドから呼ばれる"))
-    for command in (register, online):
-        command.add_argument("--server", default=SERVER, required=not SERVER, help=say("天梯网址", "ladder address", "ラダーの URL"))
+    for command in (register, online, tested):
+        command.add_argument("--server", default=SERVER, required=not SERVER and command is not tested, help=say("天梯网址", "ladder address", "ラダーの URL"))
         command.add_argument("--ca-file", help=say("自签证书文件", "CA file for a private certificate", "自己署名証明書のファイル"))
     args = parser.parse_args()
     try:

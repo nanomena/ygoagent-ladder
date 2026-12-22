@@ -18,7 +18,7 @@ import zipfile
 from aiohttp import ClientError, ClientSession, ClientTimeout, web
 from PIL import Image
 
-from . import decks, pairing, rating, replays
+from . import decks, notify, pairing, rating, replays, sdk
 from .admin import Admin
 from .decks import Refused
 from .kinds import Kinds
@@ -31,6 +31,7 @@ SETTLE = 15  # and the duel must start this much later: the engine starts it whe
 GRACE = 180  # a dropped agent may come back for this long
 REST = 60  # after the gateway refused a room, its two agents are not paired for this long
 LONGEST = 3 * 3600
+AWAY = 10  # an agent that did not ask again for this long has left the queue
 FRESH = 3  # seconds a ranking is reused, so that many viewers cost one query
 BATCH = 200  # matches packed at a time, when all replays are downloaded
 REASONS = {0: "surrender", 1: "lp", 2: "deckout", 3: "timeout"}
@@ -124,6 +125,8 @@ class Ladder:
         self.card_file = gzip.compress(Path(config["cards"]).read_bytes(), 6, mtime=0)  # for the SDK
         self.card_tag = f'"{hashlib.sha256(self.card_file).hexdigest()[:32]}"'
         self.waiting = {}  # slot: (entry, deck, slot, future)
+        self.queued = {}  # slot: (entry, waiting since, last seen), across the many requests of one wait
+        self.quiet_until = 0  # after a message to the administrator failed
         self.opening = {}  # slot: the future of the match whose room is being opened
         self.rng = random.SystemRandom()
         self.day = {}
@@ -197,6 +200,7 @@ class Ladder:
 
     async def enter(self, request):
         account = self.account(request)
+        sdk.refuse_old(request)
         body = await request.json()
         name, version = (" ".join(str(body[part]).split()) for part in ("agent", "version"))
         if not 1 <= len(name) <= 19 or not name.isprintable() or not 1 <= len(version) <= 24 or not version.isprintable():
@@ -205,25 +209,49 @@ class Ladder:
         if not season or season["status"] != "open":
             raise Refused("这个天梯现在没有进行中的赛季", "this ladder has no open season", "このラダーには開催中のシーズンがありません")
         environment = self.environments[season["environment"]]
-        if not isinstance(body["decks"], list) or not 1 <= len(body["decks"]) <= 20:
-            raise Refused("请提交 1 到 20 副卡组", "send 1 to 20 decks", "デッキは 1～20 個送ってください")
+        self.count_decks(body)
         registered, problems = [], []
         for item in body["decks"]:
-            title = str(item["name"]).strip()[:24] or "deck"
-            deck = decks.parse_ydk(str(item["ydk"]))
-            found = decks.check(deck, environment, self.cards)
-            kind = self.kinds.classify(deck) if not found else ("", {}, 0)
-            icon = item.get("icon") or kind[2]
-            if not found and icon not in deck["main"] + deck["extra"]:
-                found = [("图标要用卡组里的卡", "the icon must be a card of the deck", "アイコンはデッキのカードから選んでください")]
-            problems += [tuple(f"{title}: {text}" for text in problem) for problem in found]
-            registered.append({"digest": decks.digest(deck), "name": title, "icon": icon, "cards": deck,
-                               "kind": kind})
+            deck, found = self.read_deck(item, environment)
+            problems += [tuple(f"{deck['name']}: {text}" for text in problem) for problem in found]
+            registered.append(deck)
         if problems:
             raise self.illegal(problems)
-        entry = self.store.enter(account["id"], season["id"], name, version, registered)
-        return web.json_response({"entry": entry, "season": season["number"], "environment": environment.id,
+        used = sdk.version(request)
+        entry = self.store.enter(account["id"], season["id"], name, version, registered, used)
+        return web.json_response({"entry": entry, "season": season["number"], "environment": environment.id, "update": sdk.NEWEST if sdk.older(used, sdk.NEWEST) else None,
                                   "decks": [{"name": d["name"], "digest": d["digest"]} for d in registered]})
+
+    @staticmethod
+    def count_decks(body):
+        if not isinstance(body["decks"], list) or not 1 <= len(body["decks"]) <= 20:
+            raise Refused("请提交 1 到 20 副卡组", "send 1 to 20 decks", "デッキは 1～20 個送ってください")
+
+    def read_deck(self, item, environment):
+        """A deck as it is registered, and what is wrong with it."""
+        title = str(item["name"]).strip()[:24] or "deck"
+        deck = decks.parse_ydk(str(item["ydk"]))
+        found = decks.check(deck, environment, self.cards)
+        kind = self.kinds.classify(deck) if not found else ("", {}, 0)
+        icon = item.get("icon") or kind[2]
+        if not found and icon not in deck["main"] + deck["extra"]:
+            found = [("图标要用卡组里的卡", "the icon must be a card of the deck", "アイコンはデッキのカードから選んでください")]
+        return {"digest": decks.digest(deck), "name": title, "icon": icon, "cards": deck, "kind": kind}, found
+
+    async def check_decks(self, request):
+        """Whether decks may play, for anybody: no account is needed and nothing is kept."""
+        body = await request.json()
+        season = self.store.season(str(body["ladder"]))
+        if not season:
+            raise Refused("没有这个天梯", "no such ladder", "このラダーはありません")
+        environment = self.environments[season["environment"]]
+        self.count_decks(body)
+        out = []
+        for item in body["decks"]:
+            deck, found = self.read_deck(item, environment)
+            out.append({"name": deck["name"], "ok": not found, "kind": deck["kind"][1] or None,
+                        "problems": [dict(zip(("zh", "en", "ja"), problem)) for problem in found[:20]]})
+        return web.json_response({"environment": environment.id, "list": environment.effective, "decks": out})
 
     @staticmethod
     def illegal(problems):
@@ -256,6 +284,7 @@ class Ladder:
             return web.json_response({"match": self.assignment(match, slot)})
         future = self.opening.get(slot)  # asked again while its room is being opened: the same match answers both
         if not future:
+            sdk.refuse_old(request)  # it was let in before the update; a match it already has is still played
             status = self.store.entry(entry["id"])["season_status"]  # now, not when the request came
             if status != "open":
                 return web.json_response({"match": None, "season": status})
@@ -268,7 +297,9 @@ class Ladder:
             if problems:
                 raise self.illegal([tuple(f"{deck['name']}: {text}" for text in problem) for problem in problems])
             future = asyncio.get_running_loop().create_future()
+            since = self.queued[slot][1] if slot in self.queue_now() else time.time()
             self.waiting[slot] = (entry, deck, slot, future)
+            self.seen_waiting(slot, entry, since)
         try:
             match = await asyncio.wait_for(asyncio.shield(future), WAIT)
         except asyncio.TimeoutError:
@@ -276,7 +307,27 @@ class Ladder:
         finally:
             if slot in self.waiting and self.waiting[slot][3] is future:
                 del self.waiting[slot]
-        return web.json_response({"match": self.assignment(match, slot) if match else None, "season": "open"})
+                self.seen_waiting(slot, entry, self.queued[slot][1])
+        if match:
+            return web.json_response({"match": self.assignment(match, slot)})
+        return web.json_response({"match": None, "season": "open", "queue": self.queue(slot, entry)})
+
+    def seen_waiting(self, slot, entry, since):
+        self.queued = self.queue_now() | {slot: (entry, since, time.time())}
+
+    def queue_now(self):
+        """Who waits: an agent asks again and again, with short gaps between its requests."""
+        return {slot: value for slot, value in self.queued.items() if slot in self.waiting or time.time() - value[2] < AWAY}
+
+    def queue(self, slot, entry):
+        """What an agent that waits is told."""
+        now = self.queue_now()
+        others = [other for name, (other, *_) in now.items() if name != slot and other["season"] == entry["season"]]
+        fit = [other for other in others if not other["sparring"] and other["id"] != entry["id"]
+               and (other["account"] != entry["account"] or other["internal"])]
+        playing = self.store.one("SELECT COUNT(*) AS n FROM matches WHERE status='playing' AND season=?", entry["season"])["n"]
+        return {"waited": round(time.time() - now[slot][1]) if slot in now else 0, "others": len(fit),
+                "sparring": any(other["sparring"] for other in others), "playing": playing, "paused": self.switch("PAUSE")}
 
     # matches
 
@@ -304,7 +355,8 @@ class Ladder:
                     if entry["season"] == season["id"] and not future.done() and self.resting.get(slot, 0) <= time.time():
                         games = self.store.one("SELECT games FROM entries WHERE id=?", entry["id"])["games"]
                         candidates.append(pairing.Waiting(slot, entry["id"], entry["account"], bool(entry["internal"]),
-                                                          self.store.strength(entry["id"], deck["kind"]), games, load.get(entry["id"], 0)))
+                                                          self.store.strength(entry["id"], deck["kind"]), games, load.get(entry["id"], 0),
+                                                          bool(entry["sparring"]), time.time() - self.queued[slot][1]))
                 pair = pairing.choose(candidates, counts, self.rng)
                 if not pair or not await self.start(season, *pair):
                     break
@@ -340,6 +392,7 @@ class Ladder:
             return False
         for slot in slots:
             self.opening[slot] = self.waiting.pop(slot)[3]
+            self.queued.pop(slot, None)
         try:
             return await self.open_room(season, number, people, chosen, seeds)
         finally:
@@ -501,6 +554,23 @@ class Ladder:
         dropped = self.store.drop_stale_requests()
         if dropped:
             LOG.info("%d registrations expired without approval", dropped)
+        await self.announce()
+
+    async def announce(self):
+        """Tell the administrator about new requests, each once."""
+        robot, rows = notify.address(self.data), self.store.all("SELECT id, name FROM accounts WHERE status='pending' AND NOT told ORDER BY created")
+        if not robot or not rows or time.time() < self.quiet_until:
+            return
+        names = "、".join(row["name"] for row in rows[:10]) + (f" 等 {len(rows)} 个" if len(rows) > 10 else "")
+        port = ":8443" if self.config.get("test") else ""
+        try:
+            await asyncio.to_thread(notify.send, robot, f"新注册待审批：{names}。1 天内没有处理会自动清除。https://{self.config['public_host']}{port}/admin")
+        except Refused as problem:
+            self.quiet_until = time.time() + 600
+            LOG.warning("registrations: %s", problem)
+            return
+        for row in rows:
+            self.store.set_account(row["id"], told=1)
 
     async def seasons(self):
         for ladder in {environment.ladder for environment in self.environments.values()}:
@@ -531,7 +601,7 @@ class Ladder:
     # public pages
 
     def agent_view(self, row):
-        return {"id": row["id"], "name": row["name"], "version": row["version"], "player": row["player"], "elo": round(row["elo"], 1),
+        return {"id": row["id"], "name": row["name"], "version": row["version"], "player": row["player"], "sparring": row["sparring"], "elo": round(row["elo"], 1),
                 "error": round(Z95 * row["error"], 1), "games": row["games"]}
 
     def match_views(self, rows):
@@ -545,11 +615,11 @@ class Ladder:
              "replay": bool(g["replay_sha256"])} for g in row["games"]]} for row in rows]
 
     def entries(self, where, *values):
-        return self.store.all("SELECT e.id, e.elo, e.error, e.games, g.name, g.version, c.name AS player FROM entries e "
+        return self.store.all("SELECT e.id, e.elo, e.error, e.games, g.name, g.version, c.name AS player, c.sparring FROM entries e "
                               f"JOIN agents g ON g.id=e.agent JOIN accounts c ON c.id=g.account WHERE {where}", *values)
 
     def people(self, ids):
-        return {row["id"]: {key: row[key] for key in ("id", "name", "version", "player")}
+        return {row["id"]: {key: row[key] for key in ("id", "name", "version", "player", "sparring")}
                 for row in self.entries("e.id IN (SELECT value FROM json_each(?))", json.dumps(list(ids)))}
 
     def icons(self, ids):
@@ -577,7 +647,7 @@ class Ladder:
                 environment = self.environments[season["environment"]]
                 out.append({"id": ladder, "list": environment.effective,
                             "season": season["number"], "status": season["status"]})
-        return web.json_response({"ladders": out, "approval": not self.switch("AUTO_APPROVE"), "test": self.config.get("test", False), "host": self.config["public_host"], "port": self.config["tcp_port"]})
+        return web.json_response({"ladders": out, "sdk": sdk.NEWEST, "approval": not self.switch("AUTO_APPROVE"), "test": self.config.get("test", False), "host": self.config["public_host"], "port": self.config["tcp_port"]})
 
     async def table(self, request):
         return self.ranking(request, self.build_table)
@@ -783,6 +853,7 @@ class Ladder:
             web.get("/files/{name}", self.files),
             web.static("/static", Path(self.config["web"]) / "static"),
             web.post("/api/register", self.register),
+            web.post("/api/check", self.check_decks),
             web.post("/api/enter", self.enter),
             web.post("/api/wait", self.wait),
             web.post("/api/internal/duel-events", self.duel_event),

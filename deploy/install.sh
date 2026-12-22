@@ -5,19 +5,22 @@
 # patches/engine-replay-per-game.patch, needed the first time. docs/deploy.md tells how to prepare both.
 # TEST=1 installs a second ladder beside the first, with its own data, keys and engine: the test server. Its names end
 # in -test, its pages are on port 8443 and its duels on 6010; it uses the certificate of the first.
+# WINDBOT=DIR (made by bots/build-windbot.sh; needs Mono) also installs or updates the sparring partner. Without it an
+# installed one stays as it is.
 # Expects Node in /opt/node, certbot in /opt/certbot, nginx and sqlite3. Data and keys are never overwritten.
 # An update pauses matchmaking, waits for the running matches and backs up the database first.
 set -euo pipefail
 host=$1 gateway=$2 engine=${3:-} rooms=${ROOMS:-6}
 here=$(cd "$(dirname "$0")/.." && pwd)
-name=agent-ladder test= units=(engine gateway web daily cert)
+name=agent-ladder test= units=(engine gateway web daily cert watch windbot)
 if [ -n "${TEST:-}" ]; then
-    name=agent-ladder-test test=--test units=(engine gateway web)
+    name=agent-ladder-test test=--test units=(engine gateway web windbot)
 fi
-root=/opt/$name state=/var/lib/$name etc=/etc/$name
+root=/opt/$name state=/var/lib/$name etc=/etc/$name windbot=${WINDBOT:-}
+[ -n "$windbot" ] || [ ! -d "$root/windbot" ] || windbot=installed
 fill() {
-    sed "s/@HOST@/$host/; s/@ROOMS@/$rooms/; s/@TEST@/$test/" "$1" | if [ -z "$test" ]; then cat; else
-        sed -E '/^# port 80/,$d; s/agent-ladder/agent-ladder-test/g; s#(letsencrypt/live/agent-ladder)-test#\1#; s/ladder_(login|archive)/ladder_test_\1/g
+    sed "s/@HOST@/$host/; s/@ROOMS@/$rooms/; s/@TEST@/$test/; s/@WINDBOT@/${windbot:+agent-ladder-windbot.service}/" "$1" | if [ -z "$test" ]; then cat; else
+        sed -E '/^# port 80/,$d; s/agent-ladder/agent-ladder-test/g; s#(letsencrypt/live/agent-ladder)-test#\1#; s/ladder_(login|archive|check)/ladder_test_\1/g
             s/\b6009\b/6010/g; s/\b443\b/8443/g; s/\b7711\b/7721/g; s/\b1791([1-5])\b/1792\1/g; s/\b8790\b/8791/g; s/\b8080\b/8081/g'
     fi
 }
@@ -50,6 +53,7 @@ fi
 rsync -a --delete --exclude .git --exclude runtime --exclude .venv "$gateway/" "$root/gateway/"
 rsync -a --delete --exclude .git --exclude __pycache__ "$here/" "$root/ladder/"
 python3 "$root/ladder/tools/build_sdk.py" "$root/ladder/dist/sdk.zip"
+[ -z "$windbot" ] || [ "$windbot" = installed ] || rsync -a --delete "$windbot/" "$root/windbot/"
 chown -R root:root "$root" && chmod -R go-w "$root" && chmod -R a+rX "$root"
 [ -s "$root/ENGINE" ] || echo unknown > "$root/ENGINE"
 python3 "$root/ladder/tools/check_scripts.py" --write --cards "$base/cards.cdb" --scripts "$base/script" "$root"/ladder/environments/*.json
@@ -74,5 +78,13 @@ nginx -t && systemctl reload-or-restart nginx
 
 systemctl enable -q nginx "$name"-{engine,gateway,web}.service
 systemctl restart "$name"-{engine,gateway,web}.service
-[ -n "$test" ] || systemctl enable -q --now "$name"-{daily,cert}.timer
+[ -n "$test" ] || systemctl enable -q --now "$name"-{daily,cert,watch}.timer
+if [ -n "$windbot" ]; then
+    if [ ! -s "$etc/windbot.key" ]; then
+        new=$(mktemp -u "$state/ladder/key.XXXXXX")
+        (cd "$root/ladder" && runuser -u ladder -- env PYTHONDONTWRITEBYTECODE=1 "$root/venv/bin/python" -m ladder_server --data "$state/ladder" sparring WindBot --key-file "$new")
+        install -o root -g ladder -m 640 "$new" "$etc/windbot.key" && rm "$new"
+    fi
+    systemctl enable -q "$name-windbot.service" && systemctl restart "$name-windbot.service"
+fi
 systemctl --no-pager --plain list-units "$name-*"
