@@ -72,6 +72,7 @@ class Ladder:
         self.card_file = gzip.compress(Path(config["cards"]).read_bytes(), 6, mtime=0)  # for the SDK
         self.card_tag = f'"{hashlib.sha256(self.card_file).hexdigest()[:32]}"'
         self.waiting = {}  # slot: (entry, deck, slot, future)
+        self.opening = {}  # slot: the future of the match whose room is being opened
         self.rng = random.SystemRandom()
         self.day = {}
         self.http = None
@@ -196,16 +197,18 @@ class Ladder:
             return web.json_response({"match": self.assignment(match, slot)})
         if entry["season_status"] != "open":
             return web.json_response({"match": None, "season": entry["season_status"]})
-        old = self.waiting.pop(slot, None)
-        if old and not old[3].done():
-            old[3].set_result(None)
-        deck = self.store.next_deck(entry["id"], body.get("deck"))
-        environment = self.environments[self.store.season(entry["ladder"])["environment"]]
-        problems = decks.check(json.loads(deck["cards"]), environment, self.cards)  # again, right before the match
-        if problems:
-            raise self.illegal([tuple(f"{deck['name']}: {text}" for text in problem) for problem in problems])
-        future = asyncio.get_running_loop().create_future()
-        self.waiting[slot] = (entry, deck, slot, future)
+        future = self.opening.get(slot)  # asked again while its room is being opened: the same match answers both
+        if not future:
+            old = self.waiting.pop(slot, None)
+            if old and not old[3].done():
+                old[3].set_result(None)
+            deck = self.store.next_deck(entry["id"], body.get("deck"))
+            environment = self.environments[self.store.season(entry["ladder"])["environment"]]
+            problems = decks.check(json.loads(deck["cards"]), environment, self.cards)  # again, right before the match
+            if problems:
+                raise self.illegal([tuple(f"{deck['name']}: {text}" for text in problem) for problem in problems])
+            future = asyncio.get_running_loop().create_future()
+            self.waiting[slot] = (entry, deck, slot, future)
         try:
             match = await asyncio.wait_for(asyncio.shield(future), WAIT)
         except asyncio.TimeoutError:
@@ -217,11 +220,12 @@ class Ladder:
 
     # matches
 
+    def held(self):
+        return self.switch("PAUSE") or time.time() < self.held_until
+
     async def pair(self):
         """Start matches while there are rooms and willing agents."""
-        if self.switch("PAUSE") or time.time() < self.held_until:
-            return
-        if len(self.waiting) < 2 or not await self.engine_ready():
+        if self.held() or len(self.waiting) < 2 or not await self.engine_ready():
             return
         playing = self.store.playing()
         rooms = self.config["max_rooms"] - len(playing)
@@ -234,7 +238,7 @@ class Ladder:
             if not season or season["status"] != "open":
                 continue
             counts = self.store.pair_games(season["id"])
-            while rooms > 0:
+            while rooms > 0 and not self.held():  # opening a room takes time, so look again before each
                 candidates = []
                 for slot, (entry, deck, _, future) in self.waiting.items():
                     if entry["season"] == season["id"] and not future.done():
@@ -267,11 +271,24 @@ class Ladder:
     async def start(self, season, *slots):
         slots = list(slots)
         self.rng.shuffle(slots)
-        people = [self.waiting.pop(slot) for slot in slots]
+        people = [self.waiting[slot] for slot in slots]
         chosen = [deck for _, deck, *_ in people]
         seeds = [[secrets.randbits(32) for _ in range(8)] for _ in range(GAMES)]
         number = self.store.create_match(season["id"], people[0][0]["id"], people[1][0]["id"], chosen[0]["id"], chosen[1]["id"],
                                          slots[0], slots[1], seeds, self.engine)
+        if number is None:  # the season was closed meanwhile
+            return False
+        for slot in slots:
+            self.opening[slot] = self.waiting.pop(slot)[3]
+        try:
+            return await self.open_room(season, number, people, chosen, seeds)
+        finally:
+            for slot in slots:
+                future = self.opening.pop(slot)
+                if not future.done():
+                    future.set_result(self.store.match_of_slot(slot))
+
+    async def open_room(self, season, number, people, chosen, seeds):
         names = [entry["name"] for entry, *_ in people]
         body = {"room_id": f"{season['ladder']}-{season['number']}", "match_id": str(number), "engine": "native-pvp",
                 "players": {side: {"name": name} for side, name in zip("ab", names)},
@@ -284,15 +301,8 @@ class Ladder:
             LOG.exception("could not open a room for match %s", number)
             self.store.void(number, "room")
             self.held_until = time.time() + 20
-            for *_, future in people:
-                if not future.done():
-                    future.set_result(None)
             return False
-        match = self.store.match(number)
         LOG.info("match %s starts: %s vs %s", number, *names)
-        for *_, future in people:
-            if not future.done():
-                future.set_result(match)
         return True
 
     @staticmethod
@@ -359,15 +369,17 @@ class Ladder:
 
     def keep_replay(self, match, number, payload):
         path = self.replay_path(match, number)
-        if path.exists():
+        if not path.exists():
+            path.parent.mkdir(exist_ok=True)
+            temporary = path.with_suffix(".part")
+            with open(temporary, "wb") as out:
+                out.write(payload)
+                out.flush()
+                os.fsync(out.fileno())
+            temporary.rename(path)
+        elif path.read_bytes() != payload:
+            LOG.error("match %s game %s: another replay is already kept", match, number)
             return
-        path.parent.mkdir(exist_ok=True)
-        temporary = path.with_suffix(".part")
-        with open(temporary, "wb") as out:
-            out.write(payload)
-            out.flush()
-            os.fsync(out.fileno())
-        temporary.rename(path)
         self.store.set_replay(match, number, hashlib.sha256(payload).hexdigest(), len(payload))
 
     async def forfeit(self, match, loser):

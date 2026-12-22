@@ -1,4 +1,6 @@
+import socket
 import struct
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -25,9 +27,9 @@ def test_a_restarted_program_gets_its_slots_back(tmp_path):
 
 
 def test_a_seat_reads_the_raw_messages():
-    seats, sent = [], []
+    seats, sent, results = [], [], []
 
-    class Seat:
+    class Seat(dict):  # empty, so it counts as false
         def __init__(self, info):
             self.info, self.heard = info, []
             seats.append(self)
@@ -38,7 +40,7 @@ def test_a_seat_reads_the_raw_messages():
 
     module = SimpleNamespace(open_seat=Seat)
     match = duel.Match({"id": 1, "host": "", "port": 0, "code": "", "games": 2, "played": 0, "goes_first": True,
-                        "deck": {"name": "d", "main": [1, 2], "extra": [3]}}, module, SimpleNamespace(cards={}), "x")
+                        "deck": {"name": "d", "main": [1, 2], "extra": [3]}}, module, SimpleNamespace(cards={}), "x", finished=results.append)
     match.stream = match.client.stream = SimpleNamespace(send=lambda op, raw=b"": sent.append((op, bytes(raw))))
     match.client.host_info, match.running = None, False
     game = duel.P.STOC.GAME_MSG
@@ -51,3 +53,35 @@ def test_a_seat_reads_the_raw_messages():
         assert seat.info["player"] == player and seat.info["game"] == player + 1 and seat.info["main"] == [1, 2]
         assert seat.heard == [[(m[0], m[1:]) for m in (start, turn, ask)], [(ask[0], ask[1:])]]
     assert sent == [(duel.P.CTOS.RESPONSE, b"\x01\x00\x00\x00")] * 4 and match.played == 2
+    assert [(r.decisions, r.auto_responses) for r in results] == [(2, 0)] * 2
+
+
+def test_answers_the_client_gives_itself_are_no_decisions():
+    results = []
+    match = duel.Match({"id": 1, "host": "", "port": 0, "code": "", "games": 1, "played": 0, "goes_first": True,
+                        "deck": {"name": "d", "main": [1], "extra": []}},
+                       SimpleNamespace(choose=lambda state: 1 / 0), SimpleNamespace(cards={}), "x", finished=results.append)
+    match.stream = match.client.stream = SimpleNamespace(send=lambda *_: None)
+    match.running = False
+    start = bytes([duel.C.MSG_START, 0, 5]) + struct.pack("<2i4H", 8000, 8000, 40, 15, 40, 15)
+    for message in (start, bytes([duel.C.MSG_SELECT_CHAIN]) + bytes(11), bytes([duel.C.MSG_WIN, 0, 0])):
+        match._receive(duel.P.STOC.GAME_MSG, message)
+    assert [(r.decisions, r.auto_responses) for r in results] == [(0, 1)]
+
+
+def test_a_seat_needs_an_answer_method():
+    agent = duel.Agent(SimpleNamespace(open_seat=lambda info: None), {})
+    with pytest.raises(duel.DuelError, match="answer"):
+        agent.bind(SimpleNamespace(result=SimpleNamespace(our_player=0), main=[], extra=[]))
+
+
+def test_a_silent_room_is_left_in_time(monkeypatch):
+    monkeypatch.setattr(duel, "JOIN", 0.3)
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        match = duel.Match({"id": 1, "host": "127.0.0.1", "port": server.getsockname()[1], "code": "c", "games": 2, "played": 0,
+                            "goes_first": True, "deck": {"name": "d", "main": [1], "extra": []}},
+                           SimpleNamespace(choose=lambda state: 0), SimpleNamespace(cards={}), "x")
+        started = time.monotonic()
+        with pytest.raises(TimeoutError):
+            match.play()
+        assert time.monotonic() - started < 5

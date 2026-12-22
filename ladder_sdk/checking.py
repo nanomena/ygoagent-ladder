@@ -36,4 +36,4 @@ def replay_recorded(module, cards):
         match.client.stream = match.stream
         for message in game["messages"]:
             match._receive(P.STOC.GAME_MSG, bytes.fromhex(message))
-    return sum(result.decisions or result.auto_responses for result in results), time.monotonic() - started
+    return sum(result.decisions for result in results), time.monotonic() - started

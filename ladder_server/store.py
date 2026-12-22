@@ -222,8 +222,11 @@ class Store:
     # matches
 
     def create_match(self, season, a, b, deck_a, deck_b, slot_a, slot_b, seeds, engine):
+        """The number of the new match; None if the season is no longer open."""
         now = time.time()
         with self.transaction():
+            if self.one("SELECT status FROM seasons WHERE id=?", season)["status"] != "open":
+                return None
             for deck in (deck_a, deck_b):
                 self.db.execute("UPDATE decks SET used=? WHERE id=?", (now, deck))
             return self.db.execute(
@@ -295,7 +298,7 @@ class Store:
         rows = self.all(
             "SELECT CASE g.first WHEN 'a' THEN m.a ELSE m.b END AS first, CASE g.first WHEN 'a' THEN da.kind ELSE db.kind END AS first_kind, "
             "CASE g.first WHEN 'a' THEN m.b ELSE m.a END AS second, CASE g.first WHEN 'a' THEN db.kind ELSE da.kind END AS second_kind, "
-            "CAST((m.finished + ?) / 86400 AS INTEGER) AS day, COUNT(*) AS n, "
+            "CAST((g.finished + ?) / 86400 AS INTEGER) AS day, COUNT(*) AS n, "
             "SUM(CASE g.winner WHEN 'draw' THEN 0.5 WHEN g.first THEN 1.0 ELSE 0.0 END) AS score "
             "FROM matches m JOIN games g ON g.match=m.id JOIN decks da ON da.id=m.deck_a JOIN decks db ON db.id=m.deck_b "
             "WHERE m.season=? AND m.status='done' GROUP BY 1, 2, 3, 4, 5", rating.DAY_OFFSET, season)

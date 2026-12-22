@@ -9,6 +9,9 @@ from ._client.netduel.client import DuelError, NetDuelClient
 from .text import say
 
 
+JOIN = 30  # seconds to get into the room; the server waits 90, so there is time to try again
+
+
 class Agent:
     """The participant's module. It has choose(state), which picks from a list, or open_seat(info), which reads the
     raw messages instead; new_game(info), game_over(result) and pick_deck(names) are optional."""
@@ -34,9 +37,12 @@ class Agent:
         """The game starts and the seat is known."""
         if self.open:
             self.seat = self.open(dict(self.info, player=client.result.our_player, main=list(client.main), extra=list(client.extra)))
+            if not callable(getattr(self.seat, "answer", None)):
+                raise DuelError(say("open_seat(info) 返回的对象要有 answer(messages) 方法", "the object open_seat(info) returns needs an answer(messages) method",
+                                    "open_seat(info) が返すオブジェクトには answer(messages) メソッドが必要です"))
 
     def observe_game_message(self, msg, body):
-        if self.seat:
+        if self.seat is not None:
             self.heard.append((msg, bytes(body)))
 
     def answer(self, msg, body, _context):
@@ -74,7 +80,7 @@ class Match:
         agent = Agent(self.module, info)
         client = NetDuelClient(
             self.assignment["host"], self.assignment["port"], self.name, deck["main"], deck["extra"],
-            agent, seed=random.getrandbits(32), timeout=self.timeout, max_options=len(self.cards.cards),
+            agent, seed=random.getrandbits(32), timeout=JOIN, max_options=len(self.cards.cards),
             card_pool=self.cards, password=self.assignment["code"], allow_match_mode=True,
             track_board=not agent.open, selection_parser=agent.answer if agent.open else None)
         client.ctx.full_phase_menu = True
@@ -85,6 +91,8 @@ class Match:
     def _finish(self, payload):
         client = self.client
         client.result.lp = tuple(client._lp)
+        if client.policy.open:  # the client counts the seat's answers as its own
+            client.result.decisions, client.result.auto_responses = client.result.auto_responses, 0
         client.policy.on_duel_end(client.result)
         self.finished(client.result)
         self.played += 1
@@ -123,11 +131,14 @@ class Match:
         try:
             self.client.connect()
             self.stream = self.client.stream
-            deadline = time.monotonic() + 120
+            deadline = time.monotonic() + JOIN
             while self.played < self.assignment["games"]:
-                if self.client.host_info is None and time.monotonic() > deadline:
-                    raise TimeoutError(say("进房超时", "joining the room timed out", "入室がタイムアウトしました"))
-                op, payload = self.stream.recv(self.timeout)
+                joining = self.client.host_info is None
+                try:
+                    op, payload = self.stream.recv(max(0.01, deadline - time.monotonic()) if joining else self.timeout)
+                except TimeoutError:
+                    raise TimeoutError(say("进房超时", "joining the room timed out", "入室がタイムアウトしました") if joining else
+                                       say("服务器很久没有消息", "the server has been silent for too long", "サーバーから長時間応答がありません")) from None
                 self._receive(op, payload)
             deadline = time.monotonic() + 15
             while not self.over and time.monotonic() < deadline:  # the server records the replay from this connection

@@ -12,7 +12,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 import pytest
 
-from ladder_server import app as service, decks
+from ladder_server import app as service, decks, rating
 from ladder_server.store import Store
 
 KEY = "secret"
@@ -29,6 +29,8 @@ def replay_of(*mains):
 class Gateway:
     def __init__(self):
         self.sessions, self.closed, self.broken = {}, [], False
+        self.slow = asyncio.Event()  # cleared: rooms do not open
+        self.slow.set()
 
     def app(self):
         app = web.Application()
@@ -41,6 +43,7 @@ class Gateway:
         if self.broken:
             raise web.HTTPServiceUnavailable()
         body = await request.json()
+        await self.slow.wait()
         name = f"s{len(self.sessions) + 1}"
         self.sessions[name] = {"body": body, "status": "waiting", "connections": {
             side: {"connected": False, "disconnected_at": None} for side in "ab"}}
@@ -199,6 +202,76 @@ def test_a_finished_match_is_not_handed_out_again(world):
             await t.event(match, number, "a")
         again = await t.wait(b)
         assert again["match"]["id"] == (await asked)["match"]["id"] != match
+    scenario(world, body)
+
+
+async def until(condition):
+    async with asyncio.timeout(10):
+        while not condition():
+            await asyncio.sleep(0.02)
+
+
+def test_a_slot_that_asks_again_while_its_room_opens_gets_the_same_match(world):
+    async def body(t):
+        a, b, c = [await t.agent(name) for name in "ABC"]
+        t.gateway.slow.clear()
+        asked = [asyncio.create_task(t.wait(p)) for p in (a, b)]
+        await until(lambda: t.store.playing())
+        asked += [asyncio.create_task(t.wait(a)), asyncio.create_task(t.wait(c))]
+        await asyncio.sleep(0.5)
+        t.gateway.slow.set()
+        one, two, again, other = [answer["match"] for answer in await asyncio.gather(*asked)]
+        assert one["id"] == two["id"] == again["id"] and one["code"] == again["code"] and other is None
+        assert len(t.store.playing()) == 1 and not t.ladder.opening
+    scenario(world, body)
+
+
+def test_no_room_opens_after_the_season_was_closed(world):
+    async def body(t):
+        people = [await t.agent(name) for name in "ABCD"]
+        t.ladder.engine_seen, port, t.ladder.config["engine_port"] = 0, t.ladder.config["engine_port"], 1
+        t.gateway.slow.clear()
+        asked = [asyncio.create_task(t.wait(p)) for p in people]
+        await until(lambda: len(t.ladder.waiting) == 4)
+        t.ladder.config["engine_port"], t.ladder.held_until = port, 0
+        await until(lambda: t.store.playing())
+        t.store.close_season("md")
+        t.gateway.slow.set()
+        answers = await asyncio.gather(*asked)
+        assert sum(x["match"] is not None for x in answers) == 2
+        assert t.store.one("SELECT COUNT(*) AS n FROM matches")["n"] == 1
+    scenario(world, body)
+
+
+def test_a_game_decays_from_its_own_day(world, monkeypatch):
+    async def body(t):
+        a, b = await t.agent("A"), await t.agent("B")
+        match = (await t.pair(a, b))[0]["id"]
+        for number in (1, 2):
+            await t.event(match, number, "a")
+        midnight = (rating.day(time.time()) * rating.DAY) - rating.DAY_OFFSET
+        for number, finished in ((1, midnight - 1), (2, midnight + 1)):
+            t.store.db.execute("UPDATE games SET finished=? WHERE match=? AND number=?", (finished, match, number))
+        seen, fit = [], rating.fit
+        monkeypatch.setattr(rating, "fit", lambda combinations, totals: seen.append(totals) or fit(combinations, totals))
+        t.store.refit(t.store.season("md")["id"])
+        assert sorted(weight for _, weight in seen[0].values()) == [0.9, 1]
+    scenario(world, body)
+
+
+def test_a_replay_that_was_kept_but_not_entered_is_entered_by_the_next_report(world, monkeypatch):
+    async def body(t):
+        a, b = await t.agent("A"), await t.agent("B")
+        match = (await t.pair(a, b))[0]["id"]
+        with monkeypatch.context() as patch:
+            patch.setattr(t.ladder.store, "set_replay", lambda *_: 1 / 0)
+            assert (await t.event(match, 1, "a", GOOD)).status == 500
+        kept = lambda: t.store.one("SELECT replay_sha256, replay_bytes FROM games WHERE match=? AND number=1", match)
+        assert t.ladder.replay_path(match, 1).is_file() and kept()["replay_sha256"] is None
+        await t.event(match, 1, "a", GOOD + b"\0")  # another replay of the same game changes nothing
+        assert kept()["replay_sha256"] is None
+        await t.event(match, 1, "a", GOOD)
+        assert kept() == {"replay_sha256": hashlib.sha256(GOOD).hexdigest(), "replay_bytes": len(GOOD)}
     scenario(world, body)
 
 
