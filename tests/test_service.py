@@ -297,8 +297,7 @@ def test_a_game_decays_from_its_own_day(world, monkeypatch):
         midnight = (rating.day(time.time()) * rating.DAY) - rating.DAY_OFFSET
         for number, finished in ((1, midnight - 1), (2, midnight + 1)):
             t.store.db.execute("UPDATE games SET finished=? WHERE match=? AND number=?", (finished, match, number))
-        with t.store.transaction():
-            t.store._count_again()
+        t.store.count_again()
         seen, fit = [], rating.fit
         monkeypatch.setattr(rating, "fit", lambda combinations, totals: seen.append(totals) or fit(combinations, totals))
         t.store.refit(t.store.season("md")["id"])
@@ -383,9 +382,14 @@ def test_the_scores_are_the_games_added_up(world, monkeypatch):
         ratings, form = elo(), t.store.form(people[0]["entry"])
         assert form == [{"a": {"a": "w", "b": "l"}, "b": {"a": "l", "b": "w"}}[side].get(g["winner"], "d") for m in t.store.all("SELECT * FROM matches ORDER BY id")
                         for side in "ab" if m[side] == people[0]["entry"] for g in t.store.all("SELECT * FROM games WHERE match=? ORDER BY number", m["id"])]
-        t.store.db.execute("DELETE FROM scores")  # a database from before the table
-        again = Store(t.path / "data/ladder.sqlite3")
-        again.refit(again.season("md")["id"])
+        pages = ["/api/ladders/md/matches" + query for query in ("", f"?agent={people[0]['entry']}", f"?agent={people[0]['entry']}&before=4&deck=1", "?limit=2")]
+        listed = [[m["id"] for m in (await t.get(page))["matches"]] for page in pages]
+        involved = [m["id"] for m in t.store.all("SELECT id FROM matches WHERE ? IN (a, b) ORDER BY id DESC", people[0]["entry"])]
+        assert listed == [[6, 5, 4, 3, 2, 1], involved, [number for number in involved if number < 4], [6, 5]]
+        t.store.db.execute("UPDATE scores SET wins=0, first_kind=second_kind")  # an older version ran in between
+        t.store.db.execute("DELETE FROM scores WHERE first=1")
+        service.Ladder(t.ladder.config)
+        t.store.refit(t.store.season("md")["id"])
         after = picture()
         assert after.keys() == before.keys() and all(after[key] == pytest.approx(before[key]) for key in before) and elo() == pytest.approx(ratings)
         rules = {"themes": [{"id": "all", "name": {"zh": "全", "en": "All", "ja": "全"}, "cards": [1], "need": 1}]}

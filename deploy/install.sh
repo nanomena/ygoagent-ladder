@@ -17,7 +17,7 @@ fi
 root=/opt/$name state=/var/lib/$name etc=/etc/$name
 fill() {
     sed "s/@HOST@/$host/; s/@ROOMS@/$rooms/; s/@TEST@/$test/" "$1" | if [ -z "$test" ]; then cat; else
-        sed -E '/^# port 80/,$d; s/agent-ladder/agent-ladder-test/g; s#(letsencrypt/live/agent-ladder)-test#\1#; s/ladder_login/ladder_test_login/g
+        sed -E '/^# port 80/,$d; s/agent-ladder/agent-ladder-test/g; s#(letsencrypt/live/agent-ladder)-test#\1#; s/ladder_(login|archive)/ladder_test_\1/g
             s/\b6009\b/6010/g; s/\b443\b/8443/g; s/\b7711\b/7721/g; s/\b1791([1-5])\b/1792\1/g; s/\b8790\b/8791/g; s/\b8080\b/8081/g'
     fi
 }

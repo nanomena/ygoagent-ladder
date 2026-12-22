@@ -115,6 +115,7 @@ class Ladder:
                 self.sort_decks()
             except Exception:
                 LOG.exception("could not sort the decks again; they keep their types")
+        self.store.count_again()
         self.environments = {}
         for path in sorted(Path(config["environments"]).glob("*.json")):
             environment = decks.load_environment(path)
@@ -128,6 +129,7 @@ class Ladder:
         self.day = {}
         self.http = None
         self.art_locks, self.art_tried = {}, set()
+        self.packing = asyncio.Semaphore(1)  # one batch of replays at a time, so that downloads do not slow the service down
         self.engine_seen = 0
         self.held_until = 0  # no new rooms before this, after the gateway failed
         self.resting = {}  # slot: when it may be paired again
@@ -697,13 +699,20 @@ class Ladder:
                 if path.is_file():
                     archive.write(path, path.name)
 
-        while rows := self.store.matches(season["id"], agent, kind, before, BATCH)[1]:
-            before = rows[-1]["id"]
-            await asyncio.to_thread(add, [self.replay_path(row["id"], g["number"]) for row in rows for g in row["games"] if g["replay_sha256"]])
+        try:
+            while True:
+                async with self.packing:
+                    rows = self.store.matches(season["id"], agent, kind, before, BATCH)[1]
+                    if not rows:
+                        break
+                    before = rows[-1]["id"]
+                    await asyncio.to_thread(add, [self.replay_path(row["id"], g["number"]) for row in rows for g in row["games"] if g["replay_sha256"]])
+                await response.write(out.take())
+            await asyncio.to_thread(archive.close)
             await response.write(out.take())
-        archive.close()
-        await response.write(out.take())
-        await response.write_eof()
+            await response.write_eof()
+        except ConnectionResetError:
+            LOG.info("a download of replays was given up")
         return response
 
     async def art(self, request):

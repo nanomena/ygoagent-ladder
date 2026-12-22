@@ -59,7 +59,7 @@ CREATE TABLE IF NOT EXISTS scores(season INTEGER NOT NULL REFERENCES seasons(id)
   second INTEGER NOT NULL REFERENCES entries(id), second_kind INTEGER NOT NULL REFERENCES kinds(id),
   wins INTEGER NOT NULL, draws INTEGER NOT NULL, games INTEGER NOT NULL, day INTEGER NOT NULL, score REAL NOT NULL, weight REAL NOT NULL,
   PRIMARY KEY(season, first, first_kind, second, second_kind)) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS scores_second ON scores(season, second);
+CREATE INDEX IF NOT EXISTS scores_by_second ON scores(season, second, second_kind, first, first_kind, wins, draws, games);
 """  # scores: the finished matches added up, so that no page and no rating reads them all. It can always be made again
 #      from the games. wins and draws are those of the agent going first; score and weight have decayed up to that day.
 GAMES = 2
@@ -98,10 +98,6 @@ class Store:
         if "key_seed" not in {row["name"] for row in self.all("PRAGMA table_info(accounts)")}:
             self.db.execute("ALTER TABLE accounts ADD COLUMN key_seed TEXT NOT NULL DEFAULT ''")
         self.secret = own_secret(Path(path).with_name("account.secret"))
-        with self.transaction():
-            if self.one("SELECT COALESCE(SUM(games), 0) AS n FROM scores")["n"] != GAMES * self.one(
-                    "SELECT COUNT(*) AS n FROM matches WHERE status='done'")["n"]:  # written by a version without the table
-                self._count_again()
 
     def all(self, sql, *values):
         return [dict(row) for row in self.db.execute(sql, values)]
@@ -375,6 +371,11 @@ class Store:
                 *place, *(old[name] + new[name] for name in ("wins", "draws", "games")), day,
                 aged * old["score"] + fresh * (new["wins"] + new["draws"] / 2), aged * old["weight"] + fresh * new["games"]))
 
+    def count_again(self):
+        """At every start of the service, as an older version may have run in between."""
+        with self.transaction():
+            self._count_again()
+
     def _count_again(self):
         self.db.execute("DELETE FROM scores")
         self._count("m.status='done'")
@@ -435,21 +436,27 @@ class Store:
 
     def matches(self, season, entry=None, kind=None, before=None, limit=20):
         """How many finished matches there are with this agent and deck type, and the latest of them."""
-        played, where = ["season=?"], ["season=?", "status='done'"]
-        values = [season]
+        played, where = ["season=?"], ["status='done'"]
+        counted, values = [season], []
         if entry:
             played.append("(first=? OR second=?)")
-            where.append("(a=? OR b=?)")
-            values += [entry, entry]
+            counted += [entry, entry]
         if kind:
             played.append("(first_kind=? OR second_kind=?)")
+            counted += [kind, kind]
             where.append("(deck_a IN (SELECT id FROM decks WHERE kind=?) OR deck_b IN (SELECT id FROM decks WHERE kind=?))")
             values += [kind, kind]
-        total = self.one("SELECT COALESCE(SUM(games), 0) AS n FROM scores WHERE " + " AND ".join(played), *values)["n"] // GAMES
+        total = self.one("SELECT COALESCE(SUM(games), 0) AS n FROM scores WHERE " + " AND ".join(played), *counted)["n"] // GAMES
+        if not total:
+            return 0, []
         if before:
             where.append("id<?")
             values.append(before)
-        rows = self.all("SELECT * FROM matches WHERE " + " AND ".join(where) + " ORDER BY id DESC LIMIT ?", *values, limit) if total else []
+        # an agent's matches are found from both seats, each by its index; one search for either seat would walk the season
+        parts = [("a", entry), ("b", entry)] if entry else [("season", season)]
+        rows = self.all(" UNION ALL ".join(f"SELECT * FROM (SELECT * FROM matches WHERE {column}=? AND {' AND '.join(where)} ORDER BY id DESC LIMIT ?)"
+                                           for column, _ in parts) + " ORDER BY id DESC LIMIT ?",
+                        *(value for _, number in parts for value in (number, *values, limit)), limit)
         for row in rows:
             row["games"] = self.all("SELECT * FROM games WHERE match=? ORDER BY number", row["id"])
         return total, rows
