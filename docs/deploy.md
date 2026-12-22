@@ -10,8 +10,8 @@
    cd ygo-model-duel-server
    python tools/fetch_runtime.py tournament
    bash tools/setup_tournament_engine.sh
-   patch -p1 < ../agent-ladder/patches/gateway-seat-decks.patch
-   patch -p1 < ../agent-ladder/patches/engine-replay-per-game.patch
+   patch -p1 < ../ygoagent-ladder/patches/gateway-seat-decks.patch
+   patch -p1 < ../ygoagent-ladder/patches/engine-replay-per-game.patch
    (cd runtime/evolution && pnpm add koishipro-core.js@2.0.1)
    ```
 
