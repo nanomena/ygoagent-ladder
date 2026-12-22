@@ -27,7 +27,9 @@ from .store import GAMES, Store
 LOG = logging.getLogger("ladder")
 WAIT = 25  # seconds a waiting agent's request is held
 ARRIVE = 90  # both agents must be in the room by then
+SETTLE = 15  # and the duel must start this much later: the engine starts it when both decks are there
 GRACE = 180  # a dropped agent may come back for this long
+REST = 60  # after the gateway refused a room, its two agents are not paired for this long
 LONGEST = 3 * 3600
 FRESH = 3  # seconds the ladder table is reused, so that many viewers cost one query
 REASONS = {0: "surrender", 1: "lp", 2: "deckout", 3: "timeout"}
@@ -52,22 +54,45 @@ async def refusals(request, handler):
         return await handler(request)
     except Refused as problem:
         return web.json_response({"error": problem.text}, status=400)
-    except (KeyError, TypeError, json.JSONDecodeError, UnicodeDecodeError):
+    except (KeyError, TypeError, ValueError, OverflowError):
         LOG.exception("bad request %s", request.path)
         return error(400, "请求格式不对", "malformed request", "リクエストの形式が正しくありません")
+
+
+class RoomRefused(ClientError):
+    """The gateway works, but does not open this room."""
+
+
+def whole(text):
+    return int(text) if re.fullmatch("[0-9]{1,18}", text) else None
+
+
+def seat_names(names):
+    """The two names for the duel. The engine takes what follows ":" or "$" for something else, knows no characters
+    beyond 16 bits, and turns away a second player of the same name."""
+    first, second = (" ".join("".join("?" if ord(c) > 0xFFFF else {":": "：", "$": "＄"}.get(c, c) for c in name).split())[:19]
+                     for name in names)
+    number = 2
+    base = second
+    while second.casefold() == first.casefold():
+        second, number = f"{base[:16]} {number}", number + 1
+    return first, second
 
 
 class Ladder:
     def __init__(self, config):
         self.config = config
+        self.born = time.time()
         self.data = Path(config["data"])
         self.store = Store(self.data / "ladder.sqlite3")
         self.cards = decks.load_cards(config["cards"])
         self.kinds = Kinds(Path(config["kinds"]) / "themes.json", self.data / "themes.json", Path(config["kinds"]) / "series.json", self.cards)
         sorted_by = self.data / "kinds.sha256"
         if not sorted_by.exists() or sorted_by.read_text() != self.kinds.fingerprint():  # an upgrade changed the rules
-            self.store.classify_again(self.kinds.classify)
-            sorted_by.write_text(self.kinds.fingerprint())
+            try:
+                self.sort_decks()
+            except Exception:
+                LOG.exception("could not sort the decks again; they keep their types")
         self.environments = {}
         for path in sorted(Path(config["environments"]).glob("*.json")):
             environment = decks.load_environment(path)
@@ -83,6 +108,7 @@ class Ladder:
         self.art_locks, self.art_tried = {}, set()
         self.engine_seen = 0
         self.held_until = 0  # no new rooms before this, after the gateway failed
+        self.resting = {}  # slot: when it may be paired again
         self.tables = {}  # season: (when, answer)
         self.admin = Admin(self, config["admin_key"])
         for name in ("replays", "art"):
@@ -97,6 +123,11 @@ class Ladder:
     def set_switch(self, name, on):
         (self.data / name).touch() if on else (self.data / name).unlink(missing_ok=True)
 
+    def sort_decks(self):
+        """Give the decks of the running seasons their types again, after the rules changed."""
+        self.store.classify_again(self.kinds.classify)
+        (self.data / "kinds.sha256").write_text(self.kinds.fingerprint())
+
     # gateway
 
     async def gateway(self, method, path, body=None):
@@ -105,7 +136,7 @@ class Ladder:
             if response.status == 404:
                 return None
             if response.status >= 300:
-                raise ClientError(f"gateway answered {response.status}: {(await response.text())[:200]}")
+                raise (RoomRefused if response.status <= 500 else ClientError)(f"gateway answered {response.status}: {(await response.text())[:200]}")
             return await response.json()
 
     async def close_session(self, match):
@@ -137,13 +168,13 @@ class Ladder:
         status = "active" if self.switch("AUTO_APPROVE") else "pending"
         if status == "active":
             self.store.set_account(number, status=status)
-        LOG.info("a new account (%s): %s %s", status, number, body["name"][:24])
+        LOG.info("a new account (%s): %s %s", status, number, " ".join(body["name"].split())[:24])
         return web.json_response({"id": number, "key": key, "status": status})
 
     async def enter(self, request):
         account = self.account(request)
         body = await request.json()
-        name, version = str(body["agent"]).strip(), str(body["version"]).strip()
+        name, version = (" ".join(str(body[part]).split()) for part in ("agent", "version"))
         if not 1 <= len(name) <= 19 or not name.isprintable() or not 1 <= len(version) <= 24 or not version.isprintable():
             raise Refused("agent 名称要 1 到 19 个字，版本号 1 到 24 个字", "an agent name has 1 to 19 characters, a version 1 to 24", "エージェント名は 1～19 文字、バージョンは 1～24 文字です")
         season = self.store.season(str(body["ladder"]))
@@ -246,7 +277,7 @@ class Ladder:
             while rooms > 0 and not self.held():  # opening a room takes time, so look again before each
                 candidates = []
                 for slot, (entry, deck, _, future) in self.waiting.items():
-                    if entry["season"] == season["id"] and not future.done():
+                    if entry["season"] == season["id"] and not future.done() and self.resting.get(slot, 0) <= time.time():
                         games = self.store.one("SELECT games FROM entries WHERE id=?", entry["id"])["games"]
                         candidates.append(pairing.Waiting(slot, entry["id"], entry["account"], bool(entry["internal"]),
                                                           self.store.strength(entry["id"], deck["kind"]), games, load.get(entry["id"], 0)))
@@ -296,16 +327,20 @@ class Ladder:
     async def open_room(self, season, number, people, chosen, seeds):
         names = [entry["name"] for entry, *_ in people]
         body = {"room_id": f"{season['ladder']}-{season['number']}", "match_id": str(number), "engine": "native-pvp",
-                "players": {side: {"name": name} for side, name in zip("ab", names)},
+                "players": {side: {"name": name} for side, name in zip("ab", seat_names(names))},
                 "decks": {side: {"name": deck["name"], **json.loads(deck["cards"])} for side, deck in zip("ab", chosen)},
                 "continuous_series": True, "format": "nc", **self.plan(seeds, 1)}
         try:
             answer = await self.gateway("POST", "/api/sessions", body)
             self.store.set_session(number, answer["session"]["id"], answer["native"]["player_codes"])
-        except (ClientError, OSError, asyncio.TimeoutError, KeyError, TypeError):
+        except (ClientError, OSError, asyncio.TimeoutError, KeyError, TypeError) as problem:
             LOG.exception("could not open a room for match %s", number)
             self.store.void(number, "room")
-            self.held_until = time.time() + 20
+            if isinstance(problem, RoomRefused):  # something about these two; the others go on
+                self.resting = {slot: until for slot, until in self.resting.items() if until > time.time()}
+                self.resting.update((slot, time.time() + REST) for *_, slot, _ in people)
+            else:
+                self.held_until = time.time() + 20
             return False
         LOG.info("match %s starts: %s vs %s", number, *names)
         return True
@@ -400,10 +435,11 @@ class Ladder:
         await self.close_session(match)
 
     async def watch(self):
-        """Faults void a match, and so do two no-shows; an agent that alone fails to come or to come back loses."""
+        """Faults void a match, and so do two no-shows; an agent that alone fails to come, to hand in its deck or to
+        come back loses. While this service was down nobody could come back, so no time counts from before its start."""
         now = time.time()
         for match in self.store.playing():
-            age = now - match["created"]
+            age = now - max(match["created"], self.born)
             if not match["session"]:
                 if age > 60:
                     self.store.void(match["id"], "room")
@@ -417,13 +453,19 @@ class Ladder:
             if not started:
                 if age > ARRIVE:
                     here = [side for side in "ab" if connections[side]["connected"]]
+                    if len(here) == 2:
+                        if age <= ARRIVE + SETTLE:
+                            continue
+                        # an agent that is in the room and hands in no deck is not there to play
+                        handed_in = session.get("deck_replacements") or {}
+                        here = [side for side in here if handed_in.get(side, {}).get("replacement_count") != 0] or here
                     if len(here) == 1:
                         await self.forfeit(match, OTHER[here[0]])
                     else:
                         await self.void(match, "absent" if not here else "fault")
                 continue
             gone = [side for side in "ab" if not connections[side]["connected"]
-                    and now - (connections[side].get("disconnected_at") or now) > GRACE]
+                    and now - max(connections[side].get("disconnected_at") or now, self.born) > GRACE]
             if len(gone) == 2:
                 await self.void(match, "fault")
             elif gone and connections[OTHER[gone[0]]]["connected"]:
@@ -568,7 +610,7 @@ class Ladder:
 
     async def match_list(self, request):
         season = self.season_or_404(request)
-        number = lambda key: int(request.query[key]) if request.query.get(key, "").isdigit() else None
+        number = lambda key: whole(request.query.get(key, ""))
         total, rows = self.store.matches(season["id"], number("agent"), number("deck"), number("before"),
                                          min(number("limit") or 20, 100))
         _, people, icons = self.lookups(season["id"])
@@ -611,7 +653,7 @@ class Ladder:
 
     async def replay_archive(self, request):
         season = self.season_or_404(request)
-        number = lambda key: int(request.query[key]) if request.query.get(key, "").isdigit() else None
+        number = lambda key: whole(request.query.get(key, ""))
         _, rows = self.store.matches(season["id"], number("agent"), number("deck"), limit=500)
         paths = [self.replay_path(row["id"], g["number"]) for row in rows for g in row["games"] if g["replay_sha256"]]
 
@@ -641,7 +683,7 @@ class Ladder:
         async with self.art_locks.setdefault(code, asyncio.Lock()):
             if path.is_file():
                 return path
-            for candidate in dict.fromkeys((code, self.cards[code].base)):
+            for candidate in dict.fromkeys((code, self.cards[code].base if code in self.cards else code)):
                 try:
                     async with self.http.get(ART.format(candidate)) as response:
                         payload = await response.read() if response.status == 200 else b""
@@ -702,9 +744,9 @@ class Ladder:
             web.get("/api/ladders/{ladder}/matches", self.match_list),
             web.get("/api/ladders/{ladder}/decks", self.deck_table),
             web.get("/api/ladders/{ladder}/replays.zip", self.replay_archive),
-            web.get(r"/api/ladders/{ladder}/agents/{entry:\d+}", self.agent),
-            web.get(r"/api/replays/{match:\d+}-{number:\d}.yrp", self.replay),
-            web.get(r"/art/{code:\d+}.jpg", self.art),
+            web.get(r"/api/ladders/{ladder}/agents/{entry:\d{1,18}}", self.agent),
+            web.get(r"/api/replays/{match:\d{1,18}}-{number:\d}.yrp", self.replay),
+            web.get(r"/art/{code:\d{1,18}}.jpg", self.art),
             *self.admin.routes(),
         ])
         return app

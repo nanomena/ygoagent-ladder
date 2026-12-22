@@ -154,7 +154,7 @@ class Admin:
             self.store.open_season(self.ladder.environments[body["environment"]], days and time.time() + days * 86400)
         elif action == "themes":
             self.ladder.kinds.change(str(body["text"]))
-            self.store.classify_again(self.ladder.kinds.classify)
+            self.ladder.sort_decks()
         else:
             raise Refused("没有这个操作", "no such action", "この操作はありません")
         LOG.info("admin: %s %s", action, " ".join(str(body[k]) for k in ("account", "id", "ladder", "environment") if k in body))

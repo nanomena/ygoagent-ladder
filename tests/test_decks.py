@@ -105,6 +105,22 @@ def test_kinds_of_series(cards, tmp_path):
     assert classify(changed, *[21] * 9, 5) == "Late"
 
 
+def test_a_database_without_a_card_of_the_rules_does_not_stop_the_service(cards, tmp_path):
+    name = {"zh": "x", "en": "Beasts", "ja": "x"}
+    text = json.dumps({"themes": [{"id": "beasts", "name": name, "cards": [404, 5], "need": 1}]})
+    (tmp_path / "themes.json").write_text(text)
+    (tmp_path / "series.json").write_text("{}")
+    changed = tmp_path / "changed.json"
+    load = lambda: kinds.Kinds(tmp_path / "themes.json", changed, tmp_path / "series.json", cards)
+    assert load().classify(deck([5]))[0] == "beasts"
+    with pytest.raises(decks.Refused):  # but an administrator is told
+        load().change(text)
+    assert not changed.exists()
+    changed.write_text("not json")
+    assert load().classify(deck([5]))[0] == "beasts"
+    assert decks.representative(deck([404, 405]), cards) == 404
+
+
 def test_replay_decks():
     body = bytes(80) + struct.pack("<4I", 8000, 5, 1, 0)
     for main, extra in (([1, 2], [3]), ([4], [])):

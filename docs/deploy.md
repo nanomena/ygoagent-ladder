@@ -11,6 +11,7 @@
    python tools/fetch_runtime.py tournament
    bash tools/setup_tournament_engine.sh
    patch -p1 < ../ygoagent-ladder/patches/gateway-seat-decks.patch
+   patch -p1 < ../ygoagent-ladder/patches/gateway-hold-seats.patch
    patch -p1 < ../ygoagent-ladder/patches/engine-replay-per-game.patch
    (cd runtime/evolution && pnpm add koishipro-core.js@2.0.1)
    ```
@@ -21,7 +22,7 @@
    sudo bash deploy/install.sh 公网IP ygo-model-duel-server目录 [ygo-model-duel-server/runtime/evolution目录]
    ```
 
-   脚本可以重复执行，不覆盖数据和密钥。`ROOMS` 环境变量是同时进行的比赛数，默认 6。
+   脚本可以重复执行，不覆盖数据和密钥。更新时它先暂停匹配，等进行中的比赛打完（最多一小时，等不到就什么都不改），备份数据库，再换程序和重启。带引擎目录时，脚本和卡片也换成那个目录里的，换完再运行一次 `update-cards.sh`。`ROOMS` 环境变量是同时进行的比赛数，默认 6。
 
 3. 开赛季：
 

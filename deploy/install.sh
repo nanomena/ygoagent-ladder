@@ -1,11 +1,12 @@
 #!/bin/bash
 # Install or update the ladder on this machine, as root:
 #   deploy/install.sh PUBLIC_IP GATEWAY_DIR [ENGINE_DIR]
-# GATEWAY_DIR: ygo-model-duel-server with patches/gateway-seat-decks.patch. ENGINE_DIR: the built engine with
+# GATEWAY_DIR: ygo-model-duel-server with both patches/gateway-*.patch. ENGINE_DIR: the built engine with
 # patches/engine-replay-per-game.patch, needed the first time. docs/deploy.md tells how to prepare both.
 # TEST=1 installs a second ladder beside the first, with its own data, keys and engine: the test server. Its names end
 # in -test, its pages are on port 8443 and its duels on 6010; it uses the certificate of the first.
 # Expects Node in /opt/node, certbot in /opt/certbot, nginx and sqlite3. Data and keys are never overwritten.
+# An update pauses matchmaking, waits for the running matches and backs up the database first.
 set -euo pipefail
 host=$1 gateway=$2 engine=${3:-} rooms=${ROOMS:-6}
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -21,6 +22,8 @@ fill() {
     fi
 }
 base=$root/engine/resources/current/ygopro/base
+. "$here/deploy/drain.sh"
+trap resume EXIT
 
 id ladder >/dev/null 2>&1 || useradd --system --home-dir "$state" --shell /usr/sbin/nologin ladder
 install -d "$root" /var/www/acme
@@ -36,12 +39,19 @@ chown root:ladder "$etc"/* && chmod 640 "$etc"/*
 [ -e /opt/node-v24.14.0 ] || ln -s node /opt/node-v24.14.0  # where the gateway's replay builder looks for Node
 [ -x "$root/venv/bin/python" ] || python3 -m venv "$root/venv"
 "$root/venv/bin/pip" install -q aiohttp==3.14.3 numpy pillow
-[ -z "$engine" ] || rsync -a --delete "$engine/" "$root/engine/"
+drain
+[ ! -s "$state/ladder/ladder.sqlite3" ] || runuser -u ladder -- sqlite3 "$state/ladder/ladder.sqlite3" ".backup '$state/ladder/backups/before-update-$(date +%F-%H%M%S).sqlite3'"
+find "$state/ladder/backups" -name 'before-update-*.sqlite3' -mtime +14 -delete
+if [ -n "$engine" ]; then
+    rsync -a --delete "$engine/" "$root/engine/"
+    version=$(cat "$engine/../ENGINE" 2>/dev/null || echo unknown)
+    [ "$(readlink -f "$engine")" = "$(readlink -f "$root/engine")" ] || echo "$version" > "$root/ENGINE"
+fi
 rsync -a --delete --exclude .git --exclude runtime --exclude .venv "$gateway/" "$root/gateway/"
 rsync -a --delete --exclude .git --exclude __pycache__ "$here/" "$root/ladder/"
 python3 "$root/ladder/tools/build_sdk.py" "$root/ladder/dist/sdk.zip"
 chown -R root:root "$root" && chmod -R go-w "$root" && chmod -R a+rX "$root"
-[ -s "$root/ENGINE" ] || cp "$engine/../ENGINE" "$root/ENGINE" 2>/dev/null || echo unknown > "$root/ENGINE"
+[ -s "$root/ENGINE" ] || echo unknown > "$root/ENGINE"
 python3 "$root/ladder/tools/check_scripts.py" --write --cards "$base/cards.cdb" --scripts "$base/script" "$root"/ladder/environments/*.json
 
 for unit in "${units[@]}"; do

@@ -12,11 +12,13 @@ of its own, whichever of the two has more cards.
 from collections import Counter
 import hashlib
 import json
+import logging
 from pathlib import Path
 import unicodedata
 
 from .decks import Refused, representative
 
+LOG = logging.getLogger("ladder")
 LANGUAGES = ("zh", "en", "ja")
 JOIN = {"zh": "", "en": " + ", "ja": "・"}
 MAIN, ALSO = 5, 8  # cards of a series that make it the deck's theme, or a further one
@@ -29,11 +31,15 @@ class Kinds:
         self.default, self.changed, self.cards = Path(default), Path(changed), cards
         self.series = {int(code, 16): dict(zip(LANGUAGES, (unicodedata.normalize("NFKC", name) for name in names)))
                        for code, names in json.loads(Path(series).read_text(encoding="utf-8")).items()}
-        self.use(self.text())
+        try:
+            self.use(self.text(), strict=False)
+        except Refused:
+            LOG.exception("the administrator's deck types cannot be read; using the ones shipped")
+            self.use(self.default.read_text(encoding="utf-8"), strict=False)
 
     def fingerprint(self):
         """Changes with everything that decides the type of a deck, other than the deck."""
-        return hashlib.sha256(json.dumps([self.text(), {code: card.series for code, card in self.cards.items()}, sorted(self.series.items())],
+        return hashlib.sha256(json.dumps([self.text(), sorted((code, card.series) for code, card in self.cards.items()), sorted(self.series.items())],
                                          ensure_ascii=False).encode() + Path(__file__).read_bytes()).hexdigest()
 
     def text(self):
@@ -45,17 +51,26 @@ class Kinds:
             self.use(text)
             self.changed.write_text(text, encoding="utf-8")
         else:
+            self.use(self.default.read_text(encoding="utf-8"), strict=False)
             self.changed.unlink(missing_ok=True)
-            self.use(self.text())
 
-    def use(self, text):
+    def use(self, text, strict=True):
+        """strict: refuse a rule with a card that is not in the database. At the start such a card is left out
+        instead, so that a new database without it does not keep the service down."""
+        def bases(codes):
+            for code in map(int, codes):
+                if code in self.cards or strict:
+                    yield self.cards[code].base
+                else:
+                    LOG.error("the deck types name card %s, which the database does not have", code)
+
         try:
             rules = json.loads(text)
             ignore, engines = ({int(code, 16) for code in rules.get(part, ())} for part in ("ignore", "engines"))
             names = {int(code, 16): dict(zip(LANGUAGES, map(str, name), strict=True)) for code, name in rules.get("names", {}).items()}
             themes = [{
                 "id": str(theme["id"]), "name": {language: str(theme["name"][language])[:24] for language in LANGUAGES},
-                "cards": list(dict.fromkeys(self.cards[int(code)].base for code in theme.get("cards", ()))), "need": int(theme.get("need", 0)),
+                "cards": list(dict.fromkeys(bases(theme.get("cards", ())))), "need": int(theme.get("need", 0)),
                 "series": [int(code, 16) for code in theme.get("series", ())], "copies": int(theme.get("copies", 0)),
                 "without": set(theme.get("without", ())), "last": bool(theme.get("last")),
             } for theme in rules["themes"]]

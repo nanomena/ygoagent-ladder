@@ -1,6 +1,7 @@
 """Play one ladder match over the YGOPro protocol: one connection, one fresh client per game."""
 
 import random
+import socket
 import time
 
 from ._client.netduel import constants as C, protocol as P
@@ -10,6 +11,19 @@ from .text import say
 
 
 JOIN = 30  # seconds to get into the room; the server waits 90, so there is time to try again
+
+
+def keep_alive(sock):
+    """Notice within about 40 seconds that the connection is dead, also while the opponent thinks and nothing is sent.
+    Otherwise a computer that slept or changed its network would wait on and lose its match on time."""
+    for level, name, value in ((socket.SOL_SOCKET, "SO_KEEPALIVE", 1), (socket.IPPROTO_TCP, "TCP_KEEPIDLE", 20),
+                               (socket.IPPROTO_TCP, "TCP_KEEPALIVE", 20), (socket.IPPROTO_TCP, "TCP_KEEPINTVL", 5),
+                               (socket.IPPROTO_TCP, "TCP_KEEPCNT", 4), (socket.IPPROTO_TCP, "TCP_USER_TIMEOUT", 40000)):
+        if hasattr(socket, name):  # each system has some of them
+            try:
+                sock.setsockopt(level, getattr(socket, name), value)
+            except OSError:
+                pass
 
 
 class Agent:
@@ -78,8 +92,9 @@ class Match:
         info = {"match": self.assignment["id"], "game": number, "deck": deck["name"],
                 "goes_first": self.assignment["goes_first"] == (number == 1)}
         agent = Agent(self.module, info)
+        name = "".join(c if ord(c) <= 0xFFFF else "?" for c in self.name)  # the protocol has 16 bits for a character
         client = NetDuelClient(
-            self.assignment["host"], self.assignment["port"], self.name, deck["main"], deck["extra"],
+            self.assignment["host"], self.assignment["port"], name, deck["main"], deck["extra"],
             agent, seed=random.getrandbits(32), timeout=JOIN, max_options=len(self.cards.cards),
             card_pool=self.cards, password=self.assignment["code"], allow_match_mode=True,
             track_board=not agent.open, selection_parser=agent.answer if agent.open else None)
@@ -131,6 +146,7 @@ class Match:
         try:
             self.client.connect()
             self.stream = self.client.stream
+            keep_alive(self.stream.sock)
             deadline = time.monotonic() + JOIN
             while self.played < self.assignment["games"]:
                 joining = self.client.host_info is None

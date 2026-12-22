@@ -2,6 +2,7 @@
 
 import gzip
 import hashlib
+import http.client
 import json
 from pathlib import Path
 import ssl
@@ -46,11 +47,15 @@ class Lobby:
 
     def patiently(self, *args, log=print, **kwargs):
         """The same call, repeated through network trouble."""
+        return self._again(lambda: self.call(*args, **kwargs), log)
+
+    @staticmethod
+    def _again(step, log=print):
         delay = 1
         while True:
             try:
-                return self.call(*args, **kwargs)
-            except (OSError, ValueError) as problem:  # URLError and timeouts are OSErrors
+                return step()
+            except (OSError, ValueError, EOFError, http.client.HTTPException) as problem:  # URLError and timeouts are OSErrors
                 log(say(f"连接天梯失败：{problem}，{delay} 秒后重试", f"cannot reach the ladder: {problem}; trying again in {delay} s", 
                         f"ラダーに接続できません：{problem}。{delay} 秒後に再試行します"))
                 time.sleep(delay)
@@ -68,6 +73,9 @@ class Lobby:
 
     def card_database(self, directory):
         """The server's card database, downloaded again only when it changed."""
+        return self._again(lambda: self._card_database(directory))
+
+    def _card_database(self, directory):
         directory = Path(directory)
         directory.mkdir(parents=True, exist_ok=True)
         path, tag = directory / "cards.cdb", directory / "cards.cdb.etag"
@@ -80,6 +88,8 @@ class Lobby:
         except urllib.error.HTTPError as problem:
             if problem.code == 304:
                 return path
+            if problem.code < 500 and problem.code != 429:
+                raise LobbyError(f"HTTP {problem.code}") from None
             raise
         if payload[:15] != b"SQLite format 3":
             raise ConnectionError(say("卡片数据库下载不完整", "the card database download is incomplete", "カードデータのダウンロードが不完全です"))

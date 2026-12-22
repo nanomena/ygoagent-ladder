@@ -1,0 +1,110 @@
+diff --git a/pvp/server.py b/pvp/server.py
+index 419d2d5..c816a0d 100644
+--- a/pvp/server.py
++++ b/pvp/server.py
+@@ -28,6 +28,7 @@ import logging
+ import os
+ from pathlib import Path
+ import secrets
++import socket
+ import subprocess
+ import sys
+ import tempfile
+@@ -3122,6 +3123,11 @@ class PvpApplication:
+             await self.http.close()
+ 
+ 
++# Lobby moves with which a player could leave the seat, call off the start or throw the opponent out:
++# HS_TODUELIST, HS_TOOBSERVER, HS_NOTREADY, HS_KICK.
++LOBBY_MOVES = {0x20, 0x21, 0x23, 0x24}
++
++
+ class NativeGateway:
+     def __init__(self, application: PvpApplication, host: str, port: int):
+         self.application = application
+@@ -3156,7 +3162,19 @@ class NativeGateway:
+             pass
+         await P.close_writer(writer)
+ 
++    @staticmethod
++    def keep_alive(writer: asyncio.StreamWriter) -> None:
++        """Free the seat of a player who vanished without closing the connection, so that it can be taken again."""
++        connection = writer.get_extra_info("socket")
++        if connection is None:
++            return
++        connection.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
++        for name, value in (("TCP_KEEPIDLE", 20), ("TCP_KEEPINTVL", 5), ("TCP_KEEPCNT", 4), ("TCP_USER_TIMEOUT", 40000)):
++            if hasattr(socket, name):
++                connection.setsockopt(socket.IPPROTO_TCP, getattr(socket, name), value)
++
+     async def handle(self, reader: asyncio.StreamReader, client_writer: asyncio.StreamWriter) -> None:
++        self.keep_alive(client_writer)
+         backend_writer: asyncio.StreamWriter | None = None
+         session: dict[str, Any] | None = None
+         role = ""
+@@ -3332,6 +3350,12 @@ class NativeGateway:
+                     side,
+                 )
+                 continue
++            if (
++                opcode in LOBBY_MOVES
++                and role == "player"
++                and session.get("seat_decks")
++            ):
++                continue
+             if (
+                 opcode == P.UPDATE_DECK
+                 and role == "player"
+diff --git a/pvp/test_seat_decks.py b/pvp/test_seat_decks.py
+index f41f140..3f82d34 100644
+--- a/pvp/test_seat_decks.py
++++ b/pvp/test_seat_decks.py
+@@ -3,12 +3,14 @@
+ import asyncio
+ import hashlib
+ from pathlib import Path
++import socket
++from types import SimpleNamespace
+ 
+ import pytest
+ 
+ from pvp import protocol as P
+ from pvp.deck import load_ydk, seat_deck
+-from pvp.server import PvpApplication, public_session
++from pvp.server import NativeGateway, PvpApplication, public_session
+ 
+ ROOT = Path(__file__).resolve().parents[1]
+ A = {"name": "deck a", "main": list(range(1000, 1040)), "extra": [2000], "side": []}
+@@ -64,3 +66,32 @@ def test_bad_decks_are_refused(tmp_path, change):
+         seat_deck({**A, **change})
+     with pytest.raises(ValueError):
+         application(tmp_path).store.create(body(decks={"a": {**A, **change}, "b": B}), "127.0.0.1", 1, "", "")
++
++
++def test_a_player_can_not_undo_the_lobby(tmp_path):
++    app = application(tmp_path)
++    session = app.store.create(body(decks={"a": A, "b": B}), "127.0.0.1", 1, "", "")
++    app.ensure_fixed_deck_session(session)
++
++    async def sent():
++        reader, out = asyncio.StreamReader(), []
++
++        async def drain():
++            pass
++
++        for opcode in (0x02, 0x20, 0x21, 0x22, 0x23, 0x24, 0x14):
++            reader.feed_data(P.packet(opcode, bytes(8)))
++        reader.feed_eof()
++        with pytest.raises(asyncio.IncompleteReadError):
++            await NativeGateway(app, "127.0.0.1", 0)._client_to_backend(
++                reader, SimpleNamespace(write=out.append, drain=drain), session, "player", "a")
++        return [raw[2] for raw in out]
++
++    assert asyncio.run(sent()) == [0x02, 0x22, 0x14]
++
++
++def test_a_dead_connection_is_noticed():
++    with socket.socket() as connection:
++        NativeGateway.keep_alive(SimpleNamespace(get_extra_info=lambda _name: connection))
++        assert connection.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE)
++        assert connection.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE) == 20

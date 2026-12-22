@@ -57,6 +57,8 @@ CREATE TABLE IF NOT EXISTS games(match INTEGER NOT NULL REFERENCES matches(id), 
 """
 GAMES = 2
 PENDING = 200  # requests that may wait for the administrator
+PENDING_NEAR = 5  # and from one address
+AGENTS = 200  # agent versions of one account in a season
 EXPIRES = 86400  # and for how long
 
 
@@ -129,7 +131,8 @@ class Store:
                 raise Refused("这个群身份已经注册过账号，每人只能有一个账号。丢了 key 请找管理员重发",
                               "this group member already has an account; one account each. Ask the administrator if you lost your key",
                               "このメンバーは登録済みです。アカウントは一人一つです。キーをなくした場合は管理者に連絡してください")
-            if self.one("SELECT COUNT(*) AS n FROM accounts WHERE status='pending'")["n"] >= PENDING:
+            if self.one("SELECT COUNT(*) AS n FROM accounts WHERE status='pending'")["n"] >= PENDING \
+                    or origin and self.one("SELECT COUNT(*) AS n FROM accounts WHERE status='pending' AND origin=?", origin)["n"] >= PENDING_NEAR:
                 raise Refused("等待审批的申请太多，请稍后再试", "too many requests are waiting, try again later",
                               "承認待ちの申請が多すぎます。しばらくしてから試してください")
             number = None
@@ -219,6 +222,10 @@ class Store:
             self.db.execute("INSERT OR IGNORE INTO agents(account, name, version, created) VALUES(?,?,?,?)",
                             (account, name, version, now))
             agent = self.one("SELECT id FROM agents WHERE name=? AND version=?", name, version)["id"]
+            if not self.one("SELECT 1 FROM entries WHERE season=? AND agent=?", season, agent) and self.one(
+                    "SELECT COUNT(*) AS n FROM entries e JOIN agents g ON g.id=e.agent WHERE e.season=? AND g.account=?", season, account)["n"] >= AGENTS:
+                raise Refused(f"一个账号每赛季最多 {AGENTS} 个 agent 版本", f"an account has at most {AGENTS} agent versions in a season",
+                              f"1 アカウントにつき、1 シーズンのエージェントのバージョンは {AGENTS} 個までです")
             self.db.execute("INSERT OR IGNORE INTO entries(season, agent, elo, error, created) VALUES(?,?,?,?,?)",
                             (season, agent, rating.CENTER, rating.PRIOR, now))
             entry = self.one("SELECT id FROM entries WHERE season=? AND agent=?", season, agent)["id"]

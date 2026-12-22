@@ -124,6 +124,8 @@ def digest(deck):
 def representative(deck, cards, series=None):
     """The card shown as an icon: the strongest monster of a series, by default the deck's most common one."""
     known = [cards[code] for code in deck["main"] + deck["extra"] if code in cards]
+    if not known:  # the database changed since the deck was registered
+        return (deck["main"] + deck["extra"])[0]
     monsters = [card for card in known if card.type & MONSTER] or known
     if series:
         monsters = [card for card in monsters if series in card.series] or monsters

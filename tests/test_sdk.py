@@ -1,9 +1,11 @@
+import http.client
+import socket
 import struct
 from types import SimpleNamespace
 
 import pytest
 
-from ladder_sdk import duel
+from ladder_sdk import duel, lobby
 from ladder_sdk.slots import claim
 
 
@@ -76,9 +78,11 @@ def test_a_seat_needs_an_answer_method():
 @pytest.mark.parametrize("arrivals, waits", [([], [30]), ([27], [30, 3]), ([12] * 9, [30, 18, 6])])
 def test_a_room_that_does_not_let_the_agent_in_is_left_in_time(monkeypatch, arrivals, waits):
     """arrivals: the seconds between the messages of a room that never says that the agent is in."""
-    now, seen, arrivals = [100.0], [], list(arrivals)
+    now, seen, arrivals, options = [100.0], [], list(arrivals), []
 
     class Stream:
+        sock = SimpleNamespace(setsockopt=lambda *option: options.append(option))
+
         def recv(self, timeout):
             seen.append(timeout)
             if not arrivals or arrivals[0] > timeout:
@@ -98,3 +102,29 @@ def test_a_room_that_does_not_let_the_agent_in_is_left_in_time(monkeypatch, arri
     with pytest.raises(TimeoutError):
         match.play()
     assert seen == waits and now[0] == 130
+    assert (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1) in options  # else a dead connection would keep the seat
+
+
+def test_a_name_beyond_16_bits_can_be_sent():
+    match = duel.Match({"id": 1, "host": "", "port": 0, "code": "c", "games": 2, "played": 0, "goes_first": True,
+                        "deck": {"name": "d", "main": [1], "extra": []}},
+                       SimpleNamespace(choose=lambda state: 0), SimpleNamespace(cards={}), "\U0001f600 x")
+    assert duel.P.decode_name(duel.P.player_info(match.client.name)) == "? x"
+
+
+def test_network_trouble_is_waited_out(monkeypatch, tmp_path):
+    slept, answers = [], [http.client.IncompleteRead(b""), ConnectionError("reset"), EOFError(), {"match": None}]
+
+    def call(*_args, **_kwargs):
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(lobby.time, "sleep", slept.append)
+    ladder = lobby.Lobby("https://ladder", "key")
+    monkeypatch.setattr(ladder, "call", call)
+    assert ladder.patiently("/api/wait", {}) == {"match": None} and len(slept) == 3
+    answers += [TimeoutError(), "cards.cdb"]
+    monkeypatch.setattr(ladder, "_card_database", call)
+    assert ladder.card_database(tmp_path) == "cards.cdb" and len(slept) == 4

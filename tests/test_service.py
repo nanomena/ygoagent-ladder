@@ -31,6 +31,7 @@ class Gateway:
         self.sessions, self.closed, self.broken = {}, [], False
         self.slow, self.fails = asyncio.Event(), False  # cleared: rooms do not open; fails: they do not open in the end either
         self.slow.set()
+        self.refused = None  # a player whose rooms are refused
 
     def app(self):
         app = web.Application()
@@ -46,6 +47,8 @@ class Gateway:
         await self.slow.wait()
         if self.fails:
             raise web.HTTPServiceUnavailable()
+        if self.refused in [player["name"] for player in body["players"].values()]:
+            raise web.HTTPInternalServerError()
         name = f"s{len(self.sessions) + 1}"
         self.sessions[name] = {"body": body, "status": "waiting", "connections": {
             side: {"connected": False, "disconnected_at": None} for side in "ab"}}
@@ -424,14 +427,37 @@ def test_absent_agents_void_and_dropped_agents_lose(world, monkeypatch):
         await t.ladder.watch()
         assert t.store.match(first["id"])["status"] == "playing"  # still allowed to come back
         session["connections"]["a"]["disconnected_at"] -= 200
+        t.ladder.born -= 1000
         await t.ladder.watch()
         games = t.store.all("SELECT winner, reason FROM games WHERE match=? ORDER BY number", first["id"])
         assert games == [{"winner": "a", "reason": "lp"}, {"winner": "b", "reason": "disconnect"}]
         third, _ = await t.pair(a, b)
         t.gateway.sessions["s4"].update(status="dueling", connections={
             side: {"connected": False, "disconnected_at": time.time() - 500} for side in "ab"})
+        t.ladder.born = time.time() - 100  # nobody could come back while this service was down
+        await t.ladder.watch()
+        assert t.store.match(third["id"])["status"] == "playing"
+        t.ladder.born -= 1000
         await t.ladder.watch()
         assert t.store.match(third["id"])["void_reason"] == "fault"  # both gone: a server fault
+    scenario(world, body)
+
+
+def test_an_agent_in_the_room_must_hand_in_its_deck(world, monkeypatch):
+    async def body(t):
+        a, b = await t.agent("A"), await t.agent("B")
+        for number, (first, second, outcome) in enumerate(((1, 0, "a"), (0, 1, "b"), (0, 0, None), (1, 1, None)), 1):
+            match = (await t.pair(a, b))[0]["id"]
+            t.gateway.sessions[f"s{number}"].update(
+                connections={side: {"connected": True, "disconnected_at": None} for side in "ab"},
+                deck_replacements={"a": {"replacement_count": first}, "b": {"replacement_count": second}})
+            monkeypatch.setattr(service, "ARRIVE", -1)
+            await t.ladder.watch()
+            assert t.store.match(match)["status"] == "playing"  # the last one may just have come in
+            monkeypatch.setattr(service, "ARRIVE", -100)
+            await t.ladder.watch()
+            assert {x["winner"] for x in t.store.all("SELECT winner FROM games WHERE match=?", match)} == ({outcome} if outcome else set())
+            assert t.store.match(match)["void_reason"] == (None if outcome else "fault")
     scenario(world, body)
 
 
@@ -449,6 +475,39 @@ def test_rooms_are_limited_and_a_broken_gateway_voids(world, monkeypatch):
         assert await t.pair(*idle) == (None, None)
         assert t.store.one("SELECT COUNT(*) AS n FROM matches WHERE void_reason='room'")["n"] >= 1
     scenario(world, body, rooms=1)
+
+
+def test_a_refused_room_does_not_hold_the_others_up(world, monkeypatch):
+    monkeypatch.setattr(service, "WAIT", 2.5)
+
+    async def body(t):
+        a, b, c, d = [await t.agent(name) for name in "ABCD"]
+        t.gateway.refused = "A"
+        assert await t.pair(a, b) == (None, None) and not t.ladder.held()
+        assert await t.pair(a, b) == (None, None)
+        assert t.store.one("SELECT COUNT(*) AS n FROM matches")["n"] == 1  # they rest before the next try
+        assert (await t.pair(c, d))[0]
+        t.ladder.resting, t.gateway.refused = {}, None
+        assert (await t.pair(a, b))[0]
+    scenario(world, body)
+
+
+@pytest.mark.parametrize("names, seats", [
+    (("A", "B"), ("A", "B")), (("a:b", "$x"), ("a：b", "＄x")), (("x\U0001f600", "x\U0001f601"), ("x?", "x? 2")),
+    (("Mirror", "Mirror"), ("Mirror", "Mirror 2")), (("m" * 19, "m" * 19), ("m" * 19, "m" * 16 + " 2")), (("mirror", "Mirror"), ("mirror", "Mirror 2"))])
+def test_the_names_in_the_duel(names, seats):
+    assert service.seat_names(names) == seats and all(len(name) <= 19 for name in seats)
+
+
+def test_two_versions_of_one_agent_may_meet(world):
+    async def body(t):
+        a = await t.agent("A", internal=True)
+        entered = await t.post("/api/enter", {"ladder": "md", "agent": " A ", "version": " 2", "decks": [{"name": "d", "ydk": YDK}]}, a["key"])
+        met = await asyncio.gather(t.wait(a, "one"), t.wait({**a, "entry": entered["entry"]}, "two"))
+        assert met[0]["match"]["id"] == met[1]["match"]["id"]
+        assert {p["name"] for p in t.gateway.sessions["s1"]["body"]["players"].values()} == {"A", "A 2"}
+        assert {x["name"] for x in t.store.all("SELECT name FROM agents")} == {"A"}
+    scenario(world, body)
 
 
 def test_matchmaking_waits_for_the_engine(world):
@@ -505,6 +564,27 @@ def test_requests_nobody_approves_expire(world):
         await t.post("/api/admin/login", {"key": "admin-key"})  # the page of the administrator still shows the request that expired
         await t.post("/api/admin/act", {"action": "approve", "account": old}, status=400)
         assert t.store.account(again["key"])["status"] == "pending" and t.store.account(a["key"])
+    scenario(world, body)
+
+
+def test_limits_and_odd_requests(world, monkeypatch):
+    monkeypatch.setattr("ladder_server.store.PENDING_NEAR", 2)
+    monkeypatch.setattr("ladder_server.store.AGENTS", 2)
+
+    async def body(t):
+        a = await t.agent("A")
+        for name, address, status in (("W", "1", 200), ("X", "1", 200), ("Y", "1", 400), ("Z", "2", 200)):
+            answer = await t.client.post("/api/register", json={"name": name, "contact": "member " + name}, headers={"X-Real-IP": address})
+            assert answer.status == status
+        enter = lambda version, status: t.post("/api/enter", {"ladder": "md", "agent": "A", "version": version, "decks": [{"name": "d", "ydk": YDK}]}, a["key"], status)
+        await enter("2", 200)
+        assert "2" in (await enter("3", 400))["error"]["zh"]
+        await enter("1", 200)
+        for path in ("/api/replays/{}-1.yrp", "/art/{}.jpg", "/api/ladders/md/agents/{}"):
+            for number in ("9" * 18, "9" * 40):
+                assert (await t.client.get(path.format(number))).status == 404
+        for number in ("9" * 18, "9" * 40, "²"):
+            assert (await t.client.get("/api/ladders/md/matches", params={"agent": number, "before": number})).status == 200
     scenario(world, body)
 
 

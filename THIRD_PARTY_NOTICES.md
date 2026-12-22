@@ -5,7 +5,7 @@ The code in this repository is MIT licensed (see `LICENSE`), except as listed be
 | Path | Origin | License |
 |---|---|---|
 | `ladder_sdk/_client/` | [MirrorForce](https://github.com/tommy85/MirrorForce), maintained here | MIT, Copyright (c) 2026 MirrorForce contributors |
-| `patches/gateway-seat-decks.patch` | changes [ygo-model-duel-server](https://github.com/zwdmw/ygo-model-duel-server) | MIT, Copyright (c) 2026 zwdmw |
+| `patches/gateway-seat-decks.patch`, `patches/gateway-hold-seats.patch` | changes [ygo-model-duel-server](https://github.com/zwdmw/ygo-model-duel-server) | MIT, Copyright (c) 2026 zwdmw |
 | `patches/engine-replay-per-game.patch` | changes the compiled [Evolution server](https://github.com/diangogav/EDOpro-server-ts) | ISC, as its package declares |
 | `web/static/saira-*.woff2` | the Saira font | SIL Open Font License 1.1 (`web/static/OFL.txt`) |
 
