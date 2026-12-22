@@ -134,8 +134,11 @@ class Match:
             deadline = time.monotonic() + JOIN
             while self.played < self.assignment["games"]:
                 joining = self.client.host_info is None
+                left = deadline - time.monotonic() if joining else self.timeout
                 try:
-                    op, payload = self.stream.recv(max(0.01, deadline - time.monotonic()) if joining else self.timeout)
+                    if left <= 0:
+                        raise TimeoutError
+                    op, payload = self.stream.recv(left)
                 except TimeoutError:
                     raise TimeoutError(say("进房超时", "joining the room timed out", "入室がタイムアウトしました") if joining else
                                        say("服务器很久没有消息", "the server has been silent for too long", "サーバーから長時間応答がありません")) from None

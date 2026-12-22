@@ -29,7 +29,7 @@ def replay_of(*mains):
 class Gateway:
     def __init__(self):
         self.sessions, self.closed, self.broken = {}, [], False
-        self.slow = asyncio.Event()  # cleared: rooms do not open
+        self.slow, self.fails = asyncio.Event(), False  # cleared: rooms do not open; fails: they do not open in the end either
         self.slow.set()
 
     def app(self):
@@ -44,6 +44,8 @@ class Gateway:
             raise web.HTTPServiceUnavailable()
         body = await request.json()
         await self.slow.wait()
+        if self.fails:
+            raise web.HTTPServiceUnavailable()
         name = f"s{len(self.sessions) + 1}"
         self.sessions[name] = {"body": body, "status": "waiting", "connections": {
             side: {"connected": False, "disconnected_at": None} for side in "ab"}}
@@ -206,9 +208,10 @@ def test_a_finished_match_is_not_handed_out_again(world):
 
 
 async def until(condition):
-    async with asyncio.timeout(10):
+    async def poll():
         while not condition():
             await asyncio.sleep(0.02)
+    await asyncio.wait_for(poll(), 10)
 
 
 def test_a_slot_that_asks_again_while_its_room_opens_gets_the_same_match(world):
@@ -223,6 +226,28 @@ def test_a_slot_that_asks_again_while_its_room_opens_gets_the_same_match(world):
         one, two, again, other = [answer["match"] for answer in await asyncio.gather(*asked)]
         assert one["id"] == two["id"] == again["id"] and one["code"] == again["code"] and other is None
         assert len(t.store.playing()) == 1 and not t.ladder.opening
+    scenario(world, body)
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_closing_the_season_does_not_take_an_assigned_match_away(world, monkeypatch, broken):
+    async def body(t):
+        a, b = await t.agent("A"), await t.agent("B")
+        t.gateway.slow.clear()
+        asked = [asyncio.create_task(t.wait(p)) for p in (a, b)]
+        await until(lambda: t.ladder.opening)
+        monkeypatch.setattr(service, "WAIT", 5)
+        t.store.close_season("md")
+        again = asyncio.create_task(t.wait(a))
+        await asyncio.sleep(0.3)
+        assert not again.done()
+        t.gateway.fails = broken
+        t.gateway.slow.set()
+        matches = [answer["match"] for answer in await asyncio.gather(*asked, again)]
+        if broken:
+            assert matches == [None] * 3 and (await t.wait(a))["season"] == "closing"
+        else:
+            assert len({match["id"] for match in matches}) == 1
     scenario(world, body)
 
 
