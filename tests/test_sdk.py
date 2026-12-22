@@ -1,5 +1,4 @@
 import struct
-import time
 from types import SimpleNamespace
 
 import pytest
@@ -74,18 +73,18 @@ def test_a_seat_needs_an_answer_method():
         agent.bind(SimpleNamespace(result=SimpleNamespace(our_player=0), main=[], extra=[]))
 
 
-@pytest.mark.parametrize("chatter", [False, True])
-def test_a_room_that_does_not_let_the_agent_in_is_left_in_time(monkeypatch, chatter):
-    monkeypatch.setattr(duel, "JOIN", 0.1)
-    waits = []
+@pytest.mark.parametrize("arrivals, waits", [([], [30]), ([27], [30, 3]), ([12] * 9, [30, 18, 6])])
+def test_a_room_that_does_not_let_the_agent_in_is_left_in_time(monkeypatch, arrivals, waits):
+    """arrivals: the seconds between the messages of a room that never says that the agent is in."""
+    now, seen, arrivals = [100.0], [], list(arrivals)
 
     class Stream:
         def recv(self, timeout):
-            waits.append(timeout)
-            assert timeout <= 0.1 and len(waits) < 100
-            time.sleep(0.01 if chatter else timeout)
-            if not chatter:
+            seen.append(timeout)
+            if not arrivals or arrivals[0] > timeout:
+                now[0] += timeout
                 raise TimeoutError
+            now[0] += arrivals.pop(0)
             return duel.P.STOC.CHAT, bytes(6)
 
         def close(self):
@@ -94,7 +93,8 @@ def test_a_room_that_does_not_let_the_agent_in_is_left_in_time(monkeypatch, chat
     match = duel.Match({"id": 1, "host": "", "port": 0, "code": "c", "games": 2, "played": 0, "goes_first": True,
                         "deck": {"name": "d", "main": [1], "extra": []}},
                        SimpleNamespace(choose=lambda state: 0), SimpleNamespace(cards={}), "x")
+    monkeypatch.setattr(duel, "time", SimpleNamespace(monotonic=lambda: now[0]))
     monkeypatch.setattr(match.client, "connect", lambda: setattr(match.client, "stream", Stream()))
     with pytest.raises(TimeoutError):
         match.play()
-    assert len(waits) > 1 if chatter else len(waits) == 1
+    assert seen == waits and now[0] == 130

@@ -253,6 +253,19 @@ def test_closing_the_season_does_not_take_an_assigned_match_away(world, monkeypa
     scenario(world, body)
 
 
+def test_the_season_may_close_while_the_last_match_is_being_settled(world):
+    async def body(t):
+        a, b = await t.agent("A"), await t.agent("B")
+        match = (await t.pair(a, b))[0]["id"]
+        asked = asyncio.create_task(t.post("/api/wait", {"entry": a["entry"], "slot": "s", "deck": a["deck"], "done": match}, a["key"]))
+        await asyncio.sleep(0.3)
+        t.store.close_season("md")
+        for number in (1, 2):
+            await t.event(match, number, "a")
+        assert (await asked) == {"match": None, "season": "closing"} and not t.ladder.waiting
+    scenario(world, body)
+
+
 def test_no_room_opens_after_the_season_was_closed(world):
     async def body(t):
         people = [await t.agent(name) for name in "ABCD"]

@@ -197,8 +197,9 @@ class Ladder:
             return web.json_response({"match": self.assignment(match, slot)})
         future = self.opening.get(slot)  # asked again while its room is being opened: the same match answers both
         if not future:
-            if entry["season_status"] != "open":
-                return web.json_response({"match": None, "season": entry["season_status"]})
+            status = self.store.entry(entry["id"])["season_status"]  # now, not when the request came
+            if status != "open":
+                return web.json_response({"match": None, "season": status})
             old = self.waiting.pop(slot, None)
             if old and not old[3].done():
                 old[3].set_result(None)
