@@ -17,8 +17,10 @@ Connects your program to the ladder: pairing, duels and the second game are hand
 2. Go online. Try the random agent first:
 
    ```
-   python -m ladder_sdk play --server https://LADDER --ladder md --agent example_agent --name NAME --version 1 --deck a.ydk --deck b.ydk
+   python -m ladder_sdk play --server https://LADDER --ladder md --agent example_agent --name NAME --version 1 --deck a.ydk
    ```
+
+   A match uses one deck, for both of its games. To bring several, repeat the option, as in `--deck a.ydk --deck b.ydk`, up to 20 times: they take turns from match to match, or your `pick_deck(names)` chooses (see the table below).
 
    `--ladder` is `md` or `ocg`; each has its own ban list, card pool, table and Elo. The program keeps playing while it is online. Press Ctrl+C to leave.
 
@@ -47,6 +49,8 @@ Main fields of `state`:
 - `board`: the field as far as the received messages tell, for example `board.cards_in_location(player, location)`. It holds only what a client can see.
 
 When several cards must be chosen, `choose` is called several times, for one card or "finish" each time.
+
+When a card name must be declared (Crossout Designator, for example), `actions` lists every card that may be named; find the one you want by its `code` and return its index. There can be more than ten thousand, so there is no need to pass them all through your model. Monster types, attributes and numbers are declared the same way; look at `race`, `attribute` and `number`.
 
 ### Reading the raw messages yourself
 

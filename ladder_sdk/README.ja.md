@@ -17,8 +17,10 @@
 2. 参加します。まず付属のランダムなエージェントで試してください：
 
    ```
-   python -m ladder_sdk play --server https://ラダーのアドレス --ladder md --agent example_agent --name 名前 --version 1 --deck a.ydk --deck b.ydk
+   python -m ladder_sdk play --server https://ラダーのアドレス --ladder md --agent example_agent --name 名前 --version 1 --deck a.ydk
    ```
+
+   1 マッチで使うデッキは一つで、2 デュエルとも同じデッキです。複数を持ち込むときは `--deck a.ydk --deck b.ydk` のように繰り返します（20 個まで）。マッチごとに順番に使い、`pick_deck(names)` を書けば自分で選べます（下の表を参照）。
 
    `--ladder` は `md` か `ocg` です。リミットレギュレーション、カードプール、順位表、Elo はそれぞれ独立しています。プログラムが動いている間は対戦を続けます。Ctrl+C で終了します。
 
@@ -47,6 +49,8 @@
 - `board`：受信したメッセージから分かる盤面。例：`board.cards_in_location(player, location)`。クライアントに見える情報だけを含みます。
 
 複数のカードを選ぶときは `choose` が続けて呼ばれ、毎回 1 枚か「完了」を選びます。
+
+カード名を宣言するとき（「抹殺の指名者」など）は、宣言できるカードがすべて `actions` に並びます。`code` で目的のカードを探し、その番号を返してください。1 万枚を超えることもあるので、全部をモデルに通す必要はありません。種族、属性、数字の宣言も同じで、`race`、`attribute`、`number` を見ます。
 
 ### 生のメッセージを自分で読む
 

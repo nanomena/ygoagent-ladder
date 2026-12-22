@@ -17,8 +17,10 @@
 2. 上线。先用自带的随机 agent 试一次：
 
    ```
-   python -m ladder_sdk play --server https://天梯地址 --ladder md --agent example_agent --name 名称 --version 1 --deck a.ydk --deck b.ydk
+   python -m ladder_sdk play --server https://天梯地址 --ladder md --agent example_agent --name 名称 --version 1 --deck a.ydk
    ```
+
+   每场比赛只用一副卡组，两局都用这一副。想带多副就多写几个 `--deck`，例如 `--deck a.ydk --deck b.ydk`，最多 20 副：默认每场轮流换一副，也可以写 `pick_deck(names)` 自己选（见下表）。
 
    `--ladder` 选 `md` 或 `ocg`，两个天梯的禁卡表、卡池、榜单和 Elo 互相独立。程序在线期间会一直打，按 Ctrl+C 退出。
 
@@ -47,6 +49,8 @@
 - `board`：根据已收到的消息维护的场面，例如 `board.cards_in_location(player, location)`。只包含客户端能看到的信息。
 
 选多张卡时会连续调用几次 `choose`，每次选一张或选“完成”。
+
+要宣言卡名时（例如“抹杀之指名者”），`actions` 列出当时能宣言的每一张卡，用 `code` 找到想宣言的卡，返回它的下标。可选的卡可能上万张，不必逐个送进模型。宣言种族、属性、数字也是选下标，分别看 `race`、`attribute`、`number`。
 
 ### 自己解析原始消息
 
