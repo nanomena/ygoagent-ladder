@@ -95,13 +95,13 @@ class Store:
         self.db = sqlite3.connect(path, isolation_level=None, timeout=30)
         self.db.row_factory = sqlite3.Row
         self.db.executescript("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;" + SCHEMA)
-        if "key_seed" not in {row["name"] for row in self.all("PRAGMA table_info(accounts)")}:
-            self.db.execute("ALTER TABLE accounts ADD COLUMN key_seed TEXT NOT NULL DEFAULT ''")
-        if "sdk" not in {row["name"] for row in self.all("PRAGMA table_info(agents)")}:
-            self.db.execute("ALTER TABLE agents ADD COLUMN sdk TEXT NOT NULL DEFAULT ''")  # version it last went online with
-        if "sparring" not in {row["name"] for row in self.all("PRAGMA table_info(accounts)")}:
-            self.db.execute("ALTER TABLE accounts ADD COLUMN sparring INTEGER NOT NULL DEFAULT 0")  # the ladder's own agents, for when nobody else waits
-            self.db.execute("ALTER TABLE accounts ADD COLUMN told INTEGER NOT NULL DEFAULT 0")  # the administrator got a message about it
+        with self.transaction():  # the service and a command may open an old database at the same time
+            for table, column, kind in (("accounts", "key_seed", "TEXT NOT NULL DEFAULT ''"),
+                                        ("agents", "sdk", "TEXT NOT NULL DEFAULT ''"),  # version it last went online with
+                                        ("accounts", "sparring", "INTEGER NOT NULL DEFAULT 0"),  # the ladder's own agents, for when nobody else waits
+                                        ("accounts", "told", "INTEGER NOT NULL DEFAULT 0")):  # the administrator got a message about it
+                if column not in {row["name"] for row in self.all(f"PRAGMA table_info({table})")}:
+                    self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
         self.secret = own_secret(Path(path).with_name("account.secret"))
 
     def all(self, sql, *values):

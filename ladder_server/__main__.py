@@ -1,4 +1,4 @@
-"""python -m ladder_server serve|approve|disable|new-key|season-open|season-close|accounts"""
+"""python -m ladder_server serve|accounts|approve|disable|key|new-key|sparring|season-open|season-close|watch"""
 
 import argparse
 import datetime

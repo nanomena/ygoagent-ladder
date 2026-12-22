@@ -19,8 +19,8 @@ CERTIFICATE = 2 * 86400  # it lives 6 days and is renewed at half of that
 BACKUP = 30 * 3600
 
 
-def _state(unit):
-    return subprocess.run(["systemctl", "is-active", unit], capture_output=True, text=True, timeout=20).stdout.strip()
+def _state(unit, question="is-active"):
+    return subprocess.run(["systemctl", question, unit], capture_output=True, text=True, timeout=20).stdout.strip()
 
 
 def certificate_left(host):
@@ -32,7 +32,7 @@ def look(data, url, host, running, once):
     """{fault: what to say about it}. running: units that must run; once: units that run now and then."""
     faults = {}
     for unit in running:
-        if (state := _state(unit)) != "active":
+        if (state := _state(unit)) != "active" and _state(unit, "is-enabled") != "disabled":  # disabled: somebody turned it off
             faults[unit] = f"服务 {unit} 没有运行（{state or '未知'}）"
     for unit in once:
         if _state(unit) == "failed":
@@ -58,15 +58,22 @@ def look(data, url, host, running, once):
     return faults
 
 
-def known(data):
+def known(data, which="now"):
+    """now: what the last look found; told: what the administrator got a message about."""
     try:
-        return json.loads((Path(data) / "faults.json").read_text())
-    except (FileNotFoundError, ValueError):
+        return dict(json.loads((Path(data) / "faults.json").read_text())[which])
+    except (OSError, ValueError, KeyError, TypeError):
         return {}
 
 
+def _keep(data, now, told):
+    draft = Path(data) / "faults.json.new"
+    draft.write_text(json.dumps({"now": now, "told": told}, ensure_ascii=False))
+    draft.replace(Path(data) / "faults.json")
+
+
 def run(data, url, host, running, once, sleep=time.sleep):
-    faults, before = look(data, url, host, running, once), known(data)
+    faults, before = look(data, url, host, running, once), known(data, "told")
     if set(faults) - set(before):
         sleep(AGAIN)
         again = look(data, url, host, running, once)
@@ -75,8 +82,8 @@ def run(data, url, host, running, once, sleep=time.sleep):
     lines = ["故障：" + faults[name] for name in new] + ["已恢复：" + before[name] for name in over]
     for line in lines:
         print(line, flush=True)
+    _keep(data, faults, before)  # for the admin page, also if the message fails
     robot = notify.address(data)
     if lines and robot:
         notify.send(robot, "\n".join(lines) + f"\n{datetime.datetime.now():%m-%d %H:%M}")  # if it fails, the next look tries again
-    if lines or not (Path(data) / "faults.json").exists():
-        (Path(data) / "faults.json").write_text(json.dumps(faults, ensure_ascii=False))
+    _keep(data, faults, faults)

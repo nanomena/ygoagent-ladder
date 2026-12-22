@@ -126,6 +126,7 @@ class Ladder:
         self.card_tag = f'"{hashlib.sha256(self.card_file).hexdigest()[:32]}"'
         self.waiting = {}  # slot: (entry, deck, slot, future)
         self.queued = {}  # slot: (entry, waiting since, last seen), across the many requests of one wait
+        self.sparred = set()  # slots whose last match was against a sparring partner
         self.quiet_until = 0  # after a message to the administrator failed
         self.opening = {}  # slot: the future of the match whose room is being opened
         self.rng = random.SystemRandom()
@@ -187,8 +188,15 @@ class Ladder:
             raise fail(web.HTTPForbidden, "账号没有通过审批或已停用", "the account was declined or disabled", "アカウントは承認されなかったか、停止されています")
         return account
 
+    @staticmethod
+    def keep_free(name):
+        """The sparring partner's own name; with it taken, the partner could not go online."""
+        if name.casefold() == "windbot":
+            raise Refused("WindBot 是陪练的名字，请换一个", "WindBot is the name of the sparring partner, choose another", "WindBot は練習相手の名前です。別の名前にしてください")
+
     async def register(self, request):
         body = await request.json()
+        self.keep_free(" ".join(str(body["name"]).split()))
         address = request.headers.get("X-Real-IP", "")  # kept only as a keyed hash, to point out repeated registrations
         origin = address and hmac.new(self.config["pvp_key"].encode(), address.encode(), hashlib.sha256).hexdigest()[:16]
         number, key = self.store.register(body["name"], body["contact"], origin)
@@ -205,6 +213,8 @@ class Ladder:
         name, version = (" ".join(str(body[part]).split()) for part in ("agent", "version"))
         if not 1 <= len(name) <= 19 or not name.isprintable() or not 1 <= len(version) <= 24 or not version.isprintable():
             raise Refused("agent 名称要 1 到 19 个字，版本号 1 到 24 个字", "an agent name has 1 to 19 characters, a version 1 to 24", "エージェント名は 1～19 文字、バージョンは 1～24 文字です")
+        if not account["sparring"]:
+            self.keep_free(name)
         season = self.store.season(str(body["ladder"]))
         if not season or season["status"] != "open":
             raise Refused("这个天梯现在没有进行中的赛季", "this ladder has no open season", "このラダーには開催中のシーズンがありません")
@@ -323,11 +333,20 @@ class Ladder:
         """What an agent that waits is told."""
         now = self.queue_now()
         others = [other for name, (other, *_) in now.items() if name != slot and other["season"] == entry["season"]]
-        fit = [other for other in others if not other["sparring"] and other["id"] != entry["id"]
-               and (other["account"] != entry["account"] or other["internal"])]
-        playing = self.store.one("SELECT COUNT(*) AS n FROM matches WHERE status='playing' AND season=?", entry["season"])["n"]
-        return {"waited": round(time.time() - now[slot][1]) if slot in now else 0, "others": len(fit),
-                "sparring": any(other["sparring"] for other in others), "playing": playing, "paused": self.switch("PAUSE")}
+        playing = self.players(entry["season"])
+        busy = any(self.fits(entry, other) for other in playing)
+        return {"waited": round(time.time() - now[slot][1]) if slot in now else 0, "others": sum(self.fits(entry, other) for other in others),
+                "sparring": any(other["sparring"] for other in others) and not (busy and slot in self.sparred), "busy": busy,
+                "playing": len(playing) // 2, "paused": self.switch("PAUSE")}
+
+    @staticmethod
+    def fits(one, other):
+        """Whether these two entries are participants that may meet."""
+        return not other["sparring"] and other["id"] != one["id"] and (other["account"] != one["account"] or bool(other["internal"]))
+
+    def players(self, season):
+        """The entries that are playing now, once for each match."""
+        return [self.store.entry(match[side]) for match in self.store.playing() if match["season"] == season for side in "ab"]
 
     # matches
 
@@ -350,13 +369,15 @@ class Ladder:
                 continue
             counts = self.store.pair_games(season["id"])
             while rooms > 0 and not self.held():  # opening a room takes time, so look again before each
-                candidates = []
+                candidates, playing = [], self.players(season["id"])
                 for slot, (entry, deck, _, future) in self.waiting.items():
                     if entry["season"] == season["id"] and not future.done() and self.resting.get(slot, 0) <= time.time():
                         games = self.store.one("SELECT games FROM entries WHERE id=?", entry["id"])["games"]
+                        again = slot in self.sparred and any(self.fits(entry, other) for other in playing)
                         candidates.append(pairing.Waiting(slot, entry["id"], entry["account"], bool(entry["internal"]),
                                                           self.store.strength(entry["id"], deck["kind"]), games, load.get(entry["id"], 0),
-                                                          bool(entry["sparring"]), time.time() - self.queued[slot][1]))
+                                                          bool(entry["sparring"]), time.time() - self.queued[slot][1],
+                                                          pairing.SECOND if again else pairing.PATIENCE))
                 pair = pairing.choose(candidates, counts, self.rng)
                 if not pair or not await self.start(season, *pair):
                     break
@@ -393,6 +414,8 @@ class Ladder:
         for slot in slots:
             self.opening[slot] = self.waiting.pop(slot)[3]
             self.queued.pop(slot, None)
+        for slot, (other, *_) in zip(slots, reversed(people)):
+            (self.sparred.add if other["sparring"] else self.sparred.discard)(slot)
         try:
             return await self.open_room(season, number, people, chosen, seeds)
         finally:
@@ -561,7 +584,7 @@ class Ladder:
         robot, rows = notify.address(self.data), self.store.all("SELECT id, name FROM accounts WHERE status='pending' AND NOT told ORDER BY created")
         if not robot or not rows or time.time() < self.quiet_until:
             return
-        names = "、".join(row["name"] for row in rows[:10]) + (f" 等 {len(rows)} 个" if len(rows) > 10 else "")
+        names = "、".join(notify.plain(row["name"]) for row in rows[:10]) + (f" 等 {len(rows)} 个" if len(rows) > 10 else "")
         port = ":8443" if self.config.get("test") else ""
         try:
             await asyncio.to_thread(notify.send, robot, f"新注册待审批：{names}。1 天内没有处理会自动清除。https://{self.config['public_host']}{port}/admin")

@@ -3,11 +3,15 @@
 import asyncio
 import hashlib
 import hmac
+import http.server
 import io
 import json
 import sqlite3
 import struct
+import threading
 import time
+import urllib.error
+import urllib.request
 import zipfile
 
 from aiohttp import web
@@ -674,6 +678,29 @@ def test_a_database_from_before_keys_could_be_shown(tmp_path):
     assert (tmp_path / "account.secret").stat().st_mode & 0o777 == 0o600
 
 
+def test_two_programs_open_an_old_database_at_once(tmp_path):
+    for number in range(10):
+        path, failed = tmp_path / f"old{number}.sqlite3", []
+        with sqlite3.connect(path) as db:
+            db.execute("CREATE TABLE accounts(id INTEGER PRIMARY KEY, name TEXT, key_hash TEXT, contact TEXT, origin TEXT, status TEXT, "
+                       "internal INTEGER, created REAL)")
+        start = threading.Barrier(3)
+
+        def opens():
+            start.wait()
+            try:
+                Store(path)
+            except Exception as problem:
+                failed.append(problem)
+
+        threads = [threading.Thread(target=opens) for _ in range(3)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert not failed
+
+
 def test_sdk_versions(world, monkeypatch):
     async def body(t):
         a, b = await t.agent("A"), await t.agent("B")  # from before SDKs told their version
@@ -768,7 +795,7 @@ def test_the_queue_and_the_sparring_partner(world, monkeypatch):
         a, spar = await t.agent("A"), await t.agent("Bot")
         t.store.db.execute("UPDATE accounts SET sparring=1 WHERE name='acc Bot'")
         answer = await t.wait(a)
-        assert answer == {"match": None, "season": "open", "queue": {"waited": 1, "others": 0, "sparring": False, "playing": 0, "paused": False}} \
+        assert answer == {"match": None, "season": "open", "queue": {"waited": 1, "others": 0, "sparring": False, "busy": False, "playing": 0, "paused": False}} \
             or answer["queue"]["waited"] == 2
         bot = asyncio.create_task(t.wait(spar))
         t.ladder.set_switch("PAUSE", True)
@@ -789,6 +816,35 @@ def test_the_queue_and_the_sparring_partner(world, monkeypatch):
         t.ladder.set_switch("PAUSE", True)
         waits = await asyncio.gather(t.wait(a), t.wait(b), t.wait(spar))
         assert [x["queue"]["others"] for x in waits] == [1, 1, 2]
+    scenario(world, body)
+
+
+def test_the_sparring_partner_does_not_keep_participants_apart(world, monkeypatch):
+    monkeypatch.setattr(service, "WAIT", 1.5)
+    monkeypatch.setattr(pairing, "PATIENCE", 0.2)
+
+    async def body(t):
+        a, b, spar = await t.agent("A"), await t.agent("B"), await t.agent("Bot")
+        t.store.db.execute("UPDATE accounts SET sparring=1 WHERE name='acc Bot'")
+        first, _ = await t.pair(a, spar)
+        assert len(t.ladder.sparred) == 1
+        other = (await asyncio.gather(t.wait(b), t.wait(spar, "second")))[0]["match"]
+        t.store.void(first["id"], "admin")
+        answer, _ = await asyncio.gather(t.wait(a), t.wait(spar))  # b is playing, so a waits for it
+        assert answer["match"] is None and answer["queue"]["busy"] and not answer["queue"]["sparring"] and answer["queue"]["playing"] == 1
+        t.store.void(other["id"], "admin")
+        again, _ = await t.pair(a, spar)  # nobody is left to wait for
+        t.store.void(again["id"], "admin")
+        one, two = await t.pair(a, b)
+        assert one["id"] == two["id"] and not t.ladder.sparred
+    scenario(world, body)
+
+
+def test_the_name_of_the_sparring_partner_is_kept_free(world):
+    async def body(t):
+        await t.post("/api/register", {"name": " windbot", "contact": "somebody"}, status=400)
+        with pytest.raises(AssertionError):
+            await t.agent("WindBot")
     scenario(world, body)
 
 
@@ -826,10 +882,13 @@ def test_messages_to_the_administrator(world, monkeypatch):
         broken.clear()
         await act(action="robot", url="https://open.feishu.cn/hook/token")
         assert (t.path / "data/notify.json").stat().st_mode & 0o777 == 0o600 and len(sent) == 1
+        await register('<at user_id="all">x</at>')
+        await t.ladder.announce()
+        assert "x" in sent.pop()[1] and not any(sign in notify.plain('<at user_id="all">https://x.y</at>@all') for sign in "<>@/.:")
         await register("D")
         await t.ladder.announce()
         await t.ladder.announce()
-        assert len(sent) == 2 and "C、D" in sent[1][1] and "https://h/admin" in sent[1][1] and "contact" not in sent[1][1]
+        assert len(sent) == 2 and "D" in sent[1][1] and "https://h/admin" in sent[1][1] and "contact" not in sent[1][1]
         await register("E")
         broken.append(1)
         await t.ladder.announce()
@@ -839,9 +898,11 @@ def test_messages_to_the_administrator(world, monkeypatch):
         t.ladder.quiet_until = 0
         await t.ladder.announce()
         assert "E" in sent[2][1] and "C" not in sent[2][1]
-        (t.path / "data/faults.json").write_text(json.dumps({"disk": "磁盘"}))
+        (t.path / "data/faults.json").write_text(json.dumps({"now": {"disk": "磁盘"}, "told": {}}))
         seen = await t.get("/api/admin/overview")
         assert seen["robot"] == "open.feishu.cn" and "token" not in json.dumps(seen) and seen["faults"] == ["磁盘"]
+        (t.path / "data/notify.json").write_text("")  # damaged: as if there were none
+        assert (await t.get("/api/admin/overview"))["robot"] == ""
         await act(action="robot-off")
         assert (await t.get("/api/admin/overview"))["robot"] == ""
     scenario(world, body)
@@ -850,14 +911,14 @@ def test_messages_to_the_administrator(world, monkeypatch):
 def test_each_robot_gets_its_own_form(monkeypatch):
     calls, answers = [], []
 
-    def urlopen(request, timeout):
+    def answered(request, timeout):
         calls.append((request.full_url, json.loads(request.data)))
         answer = answers.pop(0)
         if isinstance(answer, Exception):
             raise answer
         return io.BytesIO(answer)
 
-    monkeypatch.setattr(notify.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(notify.OPENER, "open", answered)
     for url, reply, form in (("https://open.feishu.cn/open-apis/bot/v2/hook/x", b'{"code":0}', {"msg_type": "text", "content": {"text": "Agent 天梯：hi"}}),
                              ("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=x", b'{"errcode":0,"errmsg":"ok"}', {"msgtype": "text", "text": {"content": "Agent 天梯：hi"}}),
                              ("https://oapi.dingtalk.com/robot/send?access_token=x", b'{"errcode":0}', {"msgtype": "text", "text": {"content": "Agent 天梯：hi"}}),
@@ -870,8 +931,34 @@ def test_each_robot_gets_its_own_form(monkeypatch):
         with pytest.raises(decks.Refused) as problem:
             notify.send("https://open.feishu.cn/secret", "hi")
         assert "secret" not in str(problem.value.text)
-    with pytest.raises(decks.Refused):
-        notify.send("http://127.0.0.1/", "hi")
+    monkeypatch.undo()
+    for url in ("http://127.0.0.1/", "https://", "https://[secret", "https://127.0.0.1:1/a secret"):
+        with pytest.raises(decks.Refused) as problem:
+            notify.send(url, "hi")
+        assert "secret" not in str(problem.value.text)
+
+
+def test_a_message_goes_only_to_the_address_given():
+    asked = []
+
+    class Moved(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            asked.append(self.path)
+            self.send_response(302)
+            self.send_header("Location", "/elsewhere")
+            self.end_headers()
+
+        do_GET = do_POST
+
+        def log_message(self, *_):
+            pass
+
+    with http.server.HTTPServer(("127.0.0.1", 0), Moved) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        with pytest.raises(urllib.error.HTTPError):
+            notify.OPENER.open(urllib.request.Request(f"http://127.0.0.1:{server.server_port}/hook", b"x"), timeout=5)
+        server.shutdown()
+    assert asked == ["/hook"]
 
 
 def test_faults_are_told_once_and_when_they_are_over(tmp_path, monkeypatch, capsys):
@@ -897,17 +984,19 @@ def test_faults_are_told_once_and_when_they_are_over(tmp_path, monkeypatch, caps
     looks += [disk, disk]
     with pytest.raises(decks.Refused):
         run()
-    assert watch.known(tmp_path) == {}  # so the next look tells it again
+    assert watch.known(tmp_path) == disk and watch.known(tmp_path, "told") == {}  # the page shows it, and the next look tells it again
 
 
 def test_what_counts_as_a_fault(tmp_path, monkeypatch):
     states = {"web": "active", "engine": "failed", "cert": "failed", "daily": "inactive"}
-    monkeypatch.setattr(watch, "_state", states.get)
+    enabled = {"web": "enabled", "engine": "enabled", "partner": "disabled"}
+    states["partner"] = "inactive"
+    monkeypatch.setattr(watch, "_state", lambda unit, question="is-active": (states if question == "is-active" else enabled)[unit])
     monkeypatch.setattr(watch, "certificate_left", lambda host: 3600)
     monkeypatch.setattr(watch.urllib.request, "urlopen", lambda *_, **__: io.BytesIO(b"{}"))
     (tmp_path / "backups").mkdir()
     (tmp_path / "account.secret").touch()
-    look = lambda: set(watch.look(tmp_path, "http://x", "h", ["web", "engine"], ["cert", "daily"])) - {"disk"}
+    look = lambda: set(watch.look(tmp_path, "http://x", "h", ["web", "engine", "partner"], ["cert", "daily"])) - {"disk"}
     assert look() == {"engine", "cert", "certificate"}
     monkeypatch.setattr(watch, "BACKUP", -1)
     assert "backup" in look()

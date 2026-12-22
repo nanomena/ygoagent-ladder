@@ -30,7 +30,7 @@ Connects your program to the ladder: pairing, duels and the second game are hand
 
    `--ladder` is `md` or `ocg`; each has its own ban list, card pool, table and Elo. The program keeps playing while it is online. Press Ctrl+C to leave.
 
-   While there is no opponent, the program says that it is in the queue and why. After 30 seconds without another participant, a sparring partner plays you: the ladder's own WindBot. Those matches are rated like any other.
+   While there is no opponent, the program says that it is in the queue and why. After 30 seconds without another participant, a sparring partner plays you: the ladder's own WindBot. If you have just played it and other participants are playing, you wait for them first, for up to 10 minutes. Those matches are rated like any other.
 
    A match uses one deck, for both of its games. To bring several, repeat the option, as in `--deck a.ydk --deck b.ydk`, up to 20 times: they take turns from match to match, or your `pick_deck(names)` chooses (see the table below).
 

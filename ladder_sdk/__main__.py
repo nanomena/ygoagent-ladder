@@ -79,7 +79,7 @@ class Queue:
         self.said, self.until = None, 0
 
     def __call__(self, queue):
-        reason = queue["paused"], bool(queue["others"]), queue["sparring"]
+        reason = queue["paused"], bool(queue["others"]), queue["sparring"], queue["busy"]
         if reason == self.said and time.monotonic() < self.until:
             return
         self.said, self.until = reason, time.monotonic() + 300
@@ -91,6 +91,8 @@ class Queue:
             why = f"另有 {queue['others']} 个 agent 在等，正在安排房间", f"{queue['others']} more waiting, a room comes next", f"ほかに {queue['others']} 体が待機中です。ルームを準備しています"
         elif queue["sparring"]:
             why = "没有别的选手在等，马上由陪练来打", "no other participant is waiting, a sparring partner comes next", "ほかの参加者がいないため、まもなく練習相手と対戦します"
+        elif queue["busy"]:
+            why = "别的选手正在比赛，等他们打完就开打", "the other participants are playing; your match comes when they finish", "ほかの参加者は対戦中です。終わりしだい始まります"
         else:
             why = "没有别的选手在等，保持在线，有人上线就开打", "no other participant is waiting; stay online and you play when one comes", "ほかの参加者がいません。このまま待てば、参加者が来たときに始まります"
         log(say(f"排队中（已等 {waited}，{playing} 场在打）：{why[0]}", f"in the queue ({waited}, {playing} matches being played): {why[1]}",

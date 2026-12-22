@@ -1,6 +1,8 @@
 """Messages to the administrator, through the robot of a chat group: Feishu, WeCom, DingTalk, or any address that takes {"text": ...}."""
 
+import http.client
 import json
+import os
 from pathlib import Path
 import urllib.error
 import urllib.parse
@@ -11,6 +13,19 @@ from .decks import Refused
 TITLE = "Agent 天梯"  # every message starts with it: some robots only take messages with a word agreed on
 
 
+class _Stay(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_):
+        return None  # a robot answers itself; the message goes nowhere else
+
+
+OPENER = urllib.request.build_opener(_Stay)
+
+
+def plain(name):
+    """A name somebody else chose, so that no group reads a mention, a tag or a link in it."""
+    return name.translate(str.maketrans("<>@&/:.", "＜＞＠＆／：．"))
+
+
 def _file(data):
     return Path(data) / "notify.json"
 
@@ -18,7 +33,7 @@ def _file(data):
 def address(data):
     try:
         return json.loads(_file(data).read_text())["url"]
-    except FileNotFoundError:
+    except (OSError, ValueError, KeyError, TypeError):  # none, or not readable: the administrator sets it again
         return None
 
 
@@ -27,8 +42,11 @@ def set_address(data, url):
     if url is None:
         path.unlink(missing_ok=True)
         return
-    path.touch(mode=0o600)  # who has the address can write to the group
-    path.write_text(json.dumps({"url": url}))
+    draft = path.with_suffix(".new")
+    draft.unlink(missing_ok=True)
+    with open(os.open(draft, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as out:  # who has the address can write to the group
+        json.dump({"url": url}, out)
+    draft.replace(path)
 
 
 def host(url):
@@ -37,7 +55,11 @@ def host(url):
 
 def send(url, text):
     """Raises Refused if the robot did not take the message."""
-    text, name = f"{TITLE}：{text}", host(url)
+    text = f"{TITLE}：{text}"
+    try:
+        name = host(url)
+    except ValueError:
+        name = ""
     if not url.startswith("https://") or not name:
         raise Refused("地址要以 https:// 开头", "the address must start with https://", "アドレスは https:// で始めてください")
     if name.endswith((".feishu.cn", ".larksuite.com")):
@@ -46,11 +68,11 @@ def send(url, text):
         body = {"msgtype": "text", "text": {"content": text}}
     else:
         body = {"text": text}
-    request = urllib.request.Request(url, json.dumps(body).encode(), {"Content-Type": "application/json", "User-Agent": "agent-ladder"})
     try:
-        with urllib.request.urlopen(request, timeout=15) as response:
+        request = urllib.request.Request(url, json.dumps(body).encode(), {"Content-Type": "application/json", "User-Agent": "agent-ladder"})
+        with OPENER.open(request, timeout=15) as response:
             answer = response.read(4096)
-    except (OSError, ValueError) as problem:  # without the address: it is a secret
+    except (OSError, ValueError, http.client.HTTPException) as problem:  # without the address: it is a secret
         reason = f"HTTP {problem.code}" if isinstance(problem, urllib.error.HTTPError) else type(problem).__name__
         raise Refused(f"消息没有发出去：{reason}", f"the message was not sent: {reason}", f"メッセージを送れませんでした：{reason}") from None
     try:

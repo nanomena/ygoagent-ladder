@@ -6,7 +6,7 @@ set -euo pipefail
 host=$1 key=$2 known=$3 target=$4
 umask 077
 mkdir -p "$target"/{backups,replays}
-fetch() { rsync -a --timeout=120 -e "ssh -i $key -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=20 -o UserKnownHostsFile=$known -o StrictHostKeyChecking=yes" "$@"; }
+fetch() { rsync -a --ignore-existing --timeout=120 -e "ssh -i $key -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=20 -o UserKnownHostsFile=$known -o StrictHostKeyChecking=yes" "$@"; }
 fetch --include='ladder-*.sqlite3' --exclude='*' "ladder-backup@$host:backups/" "$target/backups/"
 fetch "ladder-backup@$host:replays/" "$target/replays/"
 find "$target/backups" -name 'ladder-*.sqlite3' -mtime +60 -delete

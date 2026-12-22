@@ -40,7 +40,6 @@ def playable(lobby, ladder, folder):
 
 
 def play(args, match):
-    """True if WindBot stayed until the server ended the match."""
     deck = match["deck"]
     with tempfile.NamedTemporaryFile("w", suffix=".ydk") as file:
         file.write("\n".join(["#main", *map(str, deck["main"]), "#extra", *map(str, deck["extra"]), "!side", ""]))
@@ -48,32 +47,28 @@ def play(args, match):
         done = subprocess.run(["mono", "WindBot.exe", "Name=WindBot", "Deck=" + deck["name"], "DeckFile=" + file.name, "Host=" + match["host"],
                                f"Port={match['port']}", "HostInfo=" + match["code"], "Chat=False", "DbPath=" + str(args.cards)],
                               cwd=args.windbot, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", timeout=LONGEST)
-    if done.returncode:
-        log(f"match {match['id']} with {deck['name']}: WindBot ended with {done.returncode}: {done.stdout[-600:]}")
-    return done.returncode == 0
+    log(f"match {match['id']} with {deck['name']}: WindBot ended with {done.returncode}: {done.stdout[-600 if done.returncode else -200:].strip()!r}")
 
 
 def seat(args, ladder, slot):
     lobby = Lobby(args.server, args.key_file.read_text().strip())
-    entry = tried = done = None
+    name = f"{ladder}-{slot}-{int(time.time())}"  # a new one after a restart: a match that was running then is lost
+    entry = done = None
     while True:
         try:
             if entry is None:
                 decks = playable(lobby, ladder, args.windbot)
                 entry = lobby.enter(ladder, "WindBot", VERSION, decks)["entry"]
                 log(f"{ladder} {slot}: online with {', '.join(deck['name'] for deck in decks)}")
-            answer = lobby.wait(entry, f"{ladder}-{slot}", None, done)
+            answer = lobby.wait(entry, name, None, done)
             match = answer["match"]
             if match is None:
                 if answer.get("season", "open") != "open":
                     entry = None
                     time.sleep(60)
                 continue
-            if match["id"] == tried:  # it left too early; the server still wants the rest of the match
-                time.sleep(5)
-            tried = match["id"]
-            if play(args, match):
-                done = match["id"]
+            done = match["id"]  # also if it leaves too early: it cannot join a running duel again, so it forfeits
+            play(args, match)
         except LobbyError as problem:  # no season, or the environment changed and a deck is no longer legal
             log(f"{ladder} {slot}: {problem}")
             entry = None

@@ -31,7 +31,7 @@
    sudo WINDBOT=生成目录 bash deploy/install.sh 公网IP ygo-model-duel-server目录
    ```
 
-   脚本会建好陪练账号并启动 `agent-ladder-windbot`。以后更新不用再写 `WINDBOT`，除非换了 WindBot。停用陪练：`sudo systemctl disable --now agent-ladder-windbot`，再删掉 `/opt/agent-ladder/windbot`。
+   脚本会建好陪练账号并启动 `agent-ladder-windbot`。以后更新不用再写 `WINDBOT`，除非换了 WindBot。停用陪练：`sudo systemctl disable --now agent-ladder-windbot`，再删掉 `/opt/agent-ladder/windbot`；停用的服务不算故障。
 
 4. 开赛季：
 
@@ -76,6 +76,7 @@ sudo TEST=1 ROOMS=2 bash deploy/install.sh 公网IP ygo-model-duel-server目录 
   ```
 
   拉完会检查数据库是否完好；最新的备份超过 30 小时就报错退出。数据库留 60 天，录像一直保留。
+- **退回旧版**：退到没有陪练和故障检查的版本（`473908e` 及以前）前，先运行 `sudo systemctl disable --now agent-ladder-windbot.service agent-ladder-watch.timer`，否则这两个服务会反复报错。数据库不用改。
 - **更新脚本和卡片**：`sudo bash /opt/agent-ladder/ladder/deploy/update-cards.sh`。它先暂停匹配，等进行中的比赛打完再换，然后重启。
 - **更新 ocgcore**：上面的脚本会提示 npm 上有没有新版本。先在引擎的副本里升级并试打，再用 `install.sh` 换上。
 - **改 SDK**：参赛者需要更新时，调高 `ladder_sdk/__init__.py` 里的版本号，旧版上线时会收到提示。旧版不能再用时，才调高 `ladder_server/sdk.py` 里的 `OLDEST`，低于它的版本不能上线，进行中的比赛照常打完。

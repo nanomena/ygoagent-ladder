@@ -163,7 +163,7 @@ def test_the_queue_is_explained_when_the_reason_changes(monkeypatch):
     monkeypatch.setattr(command, "log", said.append)
     monkeypatch.setattr(command.time, "monotonic", lambda: now[0])
     tell = command.Queue()
-    empty = {"waited": 25, "others": 0, "sparring": False, "playing": 0, "paused": False}
+    empty = {"waited": 25, "others": 0, "sparring": False, "busy": False, "playing": 0, "paused": False}
     for step, queue in ((25, empty), (25, empty), (25, empty | {"paused": True}), (25, empty), (299, empty), (2, empty)):
         tell(queue)
         now[0] += step

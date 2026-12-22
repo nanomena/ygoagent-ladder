@@ -140,6 +140,8 @@ def test_pairing():
     spar = pairing.Waiting("spar", 9, 9, False, 1500, 0, sparring=True)
     late = pairing.Waiting("late", 1, 1, False, 1500, 5, waited=pairing.PATIENCE)
     assert pairing.choose([w("x", 1, 1), spar], {}, rng) is None  # another participant may still come
+    patient = pairing.Waiting("late", 1, 1, False, 1500, 5, waited=pairing.PATIENCE, patience=pairing.SECOND)
+    assert pairing.choose([patient, spar], {}, rng) is None
     assert pairing.choose([late, spar], {}, rng) == ("late", "spar") and pairing.choose([spar, spar], {}, rng) is None
     assert {frozenset(pairing.choose([late, spar, w("y", 2, 2)], {}, rng)) for _ in range(50)} == {frozenset(("late", "y"))}
     assert pairing.choose([], {}, rng) is None
