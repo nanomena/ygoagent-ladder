@@ -94,7 +94,15 @@ class Store:
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(path, isolation_level=None, timeout=30)
         self.db.row_factory = sqlite3.Row
-        self.db.executescript("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;" + SCHEMA)
+        for again in range(100, -1, -1):  # SQLite does not wait here when another program opens a new database too
+            try:
+                self.db.execute("PRAGMA journal_mode=WAL")
+                break
+            except sqlite3.OperationalError:
+                if not again:
+                    raise
+                time.sleep(0.05)
+        self.db.executescript("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;" + SCHEMA)
         with self.transaction():  # the service and a command may open an old database at the same time
             for table, column, kind in (("accounts", "key_seed", "TEXT NOT NULL DEFAULT ''"),
                                         ("agents", "sdk", "TEXT NOT NULL DEFAULT ''"),  # version it last went online with

@@ -47,13 +47,14 @@ def play(args, match):
         done = subprocess.run(["mono", "WindBot.exe", "Name=WindBot", "Deck=" + deck["name"], "DeckFile=" + file.name, "Host=" + match["host"],
                                f"Port={match['port']}", "HostInfo=" + match["code"], "Chat=False", "DbPath=" + str(args.cards)],
                               cwd=args.windbot, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", timeout=LONGEST)
-    log(f"match {match['id']} with {deck['name']}: WindBot ended with {done.returncode}: {done.stdout[-600 if done.returncode else -200:].strip()!r}")
+    log(f"match {match['id']} with {deck['name']}: WindBot ended with {done.returncode}: {done.stdout[-2000:].strip()}")
+    return done.returncode == 0
 
 
 def seat(args, ladder, slot):
     lobby = Lobby(args.server, args.key_file.read_text().strip())
     name = f"{ladder}-{slot}-{int(time.time())}"  # a new one after a restart: a match that was running then is lost
-    entry = done = None
+    entry, done, pause = None, None, 0
     while True:
         try:
             if entry is None:
@@ -68,12 +69,18 @@ def seat(args, ladder, slot):
                     time.sleep(60)
                 continue
             done = match["id"]  # also if it leaves too early: it cannot join a running duel again, so it forfeits
-            play(args, match)
+            try:
+                worked = play(args, match)
+            except (OSError, subprocess.SubprocessError) as problem:
+                log(f"{ladder} {slot}: {problem!r}")
+                worked = False
+            pause = 0 if worked else min(3600, pause * 2 or 60)  # a WindBot that does not run must not hand out wins
+            time.sleep(pause)
         except LobbyError as problem:  # no season, or the environment changed and a deck is no longer legal
             log(f"{ladder} {slot}: {problem}")
             entry = None
             time.sleep(60)
-        except (OSError, subprocess.SubprocessError) as problem:
+        except OSError as problem:
             log(f"{ladder} {slot}: {problem!r}")
             time.sleep(30)
 

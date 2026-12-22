@@ -833,10 +833,25 @@ def test_the_sparring_partner_does_not_keep_participants_apart(world, monkeypatc
         answer, _ = await asyncio.gather(t.wait(a), t.wait(spar))  # b is playing, so a waits for it
         assert answer["match"] is None and answer["queue"]["busy"] and not answer["queue"]["sparring"] and answer["queue"]["playing"] == 1
         t.store.void(other["id"], "admin")
-        again, _ = await t.pair(a, spar)  # nobody is left to wait for
-        t.store.void(again["id"], "admin")
+        answer, _ = await asyncio.gather(t.wait(a), t.wait(spar))  # b has just finished and will ask again soon
+        assert answer["match"] is None and not answer["queue"]["sparring"] and not answer["queue"]["busy"]
+        monkeypatch.setattr(pairing, "BACK", 0)
+
+        def over():
+            for match in t.store.playing():
+                t.store.void(match["id"], "admin")
+
+        assert (await t.pair(a, spar))[0]  # b does not come
+        assert (await asyncio.gather(t.wait(a, "second"), t.wait(spar, "second")))[0]["match"]  # playing itself is nobody to wait for
+        monkeypatch.setattr(pairing, "BACK", 30)
+        assert t.ladder.busy(t.store.entry(b["entry"]), t.ladder.running(1)) and not t.ladder.busy(t.store.entry(a["entry"]), t.ladder.running(1))
+        over()
+        before, t.gateway.refused = dict(t.ladder.sparred), "B"
+        assert await t.pair(b, spar) == (None, None) and t.ladder.sparred == before  # no room, so no match with the partner
+        t.gateway.refused = None
+        t.ladder.resting.clear()
         one, two = await t.pair(a, b)
-        assert one["id"] == two["id"] and not t.ladder.sparred
+        assert one["id"] == two["id"] and [slot.partition(":")[2] for slot in t.ladder.sparred] == ["second"]
     scenario(world, body)
 
 

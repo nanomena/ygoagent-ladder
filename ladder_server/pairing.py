@@ -5,6 +5,7 @@ import math
 
 PATIENCE = 30  # seconds an agent waits for another participant before it plays the ladder's own sparring partner
 SECOND = 600  # and before it plays one again while others are playing: else the two would always miss each other
+BACK = 30  # who has just finished may take this long to ask for the next match, and counts as playing until then
 
 
 @dataclass(frozen=True)

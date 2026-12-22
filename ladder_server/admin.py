@@ -98,7 +98,8 @@ class Admin:
         matches = ("SELECT m.id, s.ladder, ga.name AS a, gb.name AS b, m.created, m.finished, m.void_reason, "
                    "(SELECT COUNT(*) FROM games g WHERE g.match=m.id) AS games FROM matches m JOIN seasons s ON s.id=m.season "
                    "JOIN entries ea ON ea.id=m.a JOIN entries eb ON eb.id=m.b JOIN agents ga ON ga.id=ea.agent "
-                   "JOIN agents gb ON gb.id=eb.agent WHERE m.status=? ORDER BY m.void_reason IS 'admin' DESC, m.id DESC LIMIT ?")  # those that can be restored first
+                   "JOIN agents gb ON gb.id=eb.agent WHERE m.status=? ORDER BY m.id DESC LIMIT ?")
+        void = matches.replace("ORDER BY", "ORDER BY m.void_reason IS 'admin' DESC,")  # those that can be restored first
         accounts = self.store.all("SELECT id, name, contact, origin, internal, sparring, status, created FROM accounts ORDER BY status!='pending', created")
         shared = {}
         for account in accounts:
@@ -115,7 +116,7 @@ class Admin:
             "paused": self.ladder.switch("PAUSE"), "auto_approve": self.ladder.switch("AUTO_APPROVE"), "rooms": self.ladder.config["max_rooms"], "machine": self.machine(),
             "waiting": [{"ladder": entry["ladder"], "agent": f"{entry['name']} {entry['version']}", "deck": deck["name"]}
                         for entry, deck, *_ in self.ladder.waiting.values()],
-            "playing": self.store.all(matches, "playing", 100), "done": self.store.all(matches, "done", 10), "void": self.store.all(matches, "void", 30),
+            "playing": self.store.all(matches, "playing", 100), "done": self.store.all(matches, "done", 10), "void": self.store.all(void, "void", 30),
             "robot": notify.host(notify.address(self.ladder.data) or ""), "faults": list(watch.known(self.ladder.data).values()),
             "accounts": accounts,
             "seasons": self.store.all("SELECT s.ladder, s.number, s.environment, s.status, s.started, s.ends, s.decay, "

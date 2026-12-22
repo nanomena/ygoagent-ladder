@@ -126,7 +126,7 @@ class Ladder:
         self.card_tag = f'"{hashlib.sha256(self.card_file).hexdigest()[:32]}"'
         self.waiting = {}  # slot: (entry, deck, slot, future)
         self.queued = {}  # slot: (entry, waiting since, last seen), across the many requests of one wait
-        self.sparred = set()  # slots whose last match was against a sparring partner
+        self.sparred = {}  # slot whose last match was against a sparring partner: when somebody it could wait for was last playing
         self.quiet_until = 0  # after a message to the administrator failed
         self.opening = {}  # slot: the future of the match whose room is being opened
         self.rng = random.SystemRandom()
@@ -333,20 +333,31 @@ class Ladder:
         """What an agent that waits is told."""
         now = self.queue_now()
         others = [other for name, (other, *_) in now.items() if name != slot and other["season"] == entry["season"]]
-        playing = self.players(entry["season"])
-        busy = any(self.fits(entry, other) for other in playing)
+        playing = self.running(entry["season"])
         return {"waited": round(time.time() - now[slot][1]) if slot in now else 0, "others": sum(self.fits(entry, other) for other in others),
-                "sparring": any(other["sparring"] for other in others) and not (busy and slot in self.sparred), "busy": busy,
-                "playing": len(playing) // 2, "paused": self.switch("PAUSE")}
+                "sparring": any(other["sparring"] for other in others) and not self.patient(slot, entry, playing),
+                "busy": self.busy(entry, playing), "playing": len(playing), "paused": self.switch("PAUSE")}
 
     @staticmethod
     def fits(one, other):
         """Whether these two entries are participants that may meet."""
         return not other["sparring"] and other["id"] != one["id"] and (other["account"] != one["account"] or bool(other["internal"]))
 
-    def players(self, season):
-        """The entries that are playing now, once for each match."""
-        return [self.store.entry(match[side]) for match in self.store.playing() if match["season"] == season for side in "ab"]
+    def running(self, season):
+        """The two entries of each match that is being played."""
+        return [(self.store.entry(match["a"]), self.store.entry(match["b"])) for match in self.store.playing() if match["season"] == season]
+
+    def busy(self, entry, playing):
+        """Whether somebody this one may meet is playing a third."""
+        return any(self.fits(entry, other) for match in playing if entry["id"] not in (match[0]["id"], match[1]["id"]) for other in match)
+
+    def patient(self, slot, entry, playing):
+        """Whether this slot, after a match with the sparring partner, waits longer for somebody who is playing or has just finished."""
+        if slot not in self.sparred:
+            return False
+        if self.busy(entry, playing):
+            self.sparred[slot] = time.time()
+        return time.time() - self.sparred[slot] < pairing.BACK
 
     # matches
 
@@ -369,15 +380,14 @@ class Ladder:
                 continue
             counts = self.store.pair_games(season["id"])
             while rooms > 0 and not self.held():  # opening a room takes time, so look again before each
-                candidates, playing = [], self.players(season["id"])
+                candidates, playing = [], self.running(season["id"])
                 for slot, (entry, deck, _, future) in self.waiting.items():
                     if entry["season"] == season["id"] and not future.done() and self.resting.get(slot, 0) <= time.time():
                         games = self.store.one("SELECT games FROM entries WHERE id=?", entry["id"])["games"]
-                        again = slot in self.sparred and any(self.fits(entry, other) for other in playing)
                         candidates.append(pairing.Waiting(slot, entry["id"], entry["account"], bool(entry["internal"]),
                                                           self.store.strength(entry["id"], deck["kind"]), games, load.get(entry["id"], 0),
                                                           bool(entry["sparring"]), time.time() - self.queued[slot][1],
-                                                          pairing.SECOND if again else pairing.PATIENCE))
+                                                          pairing.SECOND if self.patient(slot, entry, playing) else pairing.PATIENCE))
                 pair = pairing.choose(candidates, counts, self.rng)
                 if not pair or not await self.start(season, *pair):
                     break
@@ -414,10 +424,14 @@ class Ladder:
         for slot in slots:
             self.opening[slot] = self.waiting.pop(slot)[3]
             self.queued.pop(slot, None)
-        for slot, (other, *_) in zip(slots, reversed(people)):
-            (self.sparred.add if other["sparring"] else self.sparred.discard)(slot)
         try:
-            return await self.open_room(season, number, people, chosen, seeds)
+            opened = await self.open_room(season, number, people, chosen, seeds)
+            if opened:
+                for slot, (other, *_) in zip(slots, reversed(people)):
+                    self.sparred.pop(slot, None)
+                    if other["sparring"]:
+                        self.sparred[slot] = 0
+            return opened
         finally:
             for slot in slots:
                 future = self.opening.pop(slot)
