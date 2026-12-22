@@ -137,14 +137,17 @@ class Store:
         """The running season, else the last one."""
         return self.one("SELECT * FROM seasons WHERE ladder=? ORDER BY status='closed', number DESC LIMIT 1", ladder)
 
-    def open_season(self, environment, ends=None, decay=rating.DECAY):
+    def open_season(self, environment, ends=None, decay=rating.DECAY, trial=False):
+        """A trial is number 0 and comes before season 1."""
         with self.transaction():
             last = self.one("SELECT number, status FROM seasons WHERE ladder=? ORDER BY number DESC", environment.ladder)
             if last and last["status"] != "closed":
                 raise Refused("当前赛季还没结束", "the current season is still running", "現在のシーズンがまだ終わっていません")
+            if last and trial:
+                raise Refused("试运行只能在第 1 赛季之前", "a trial comes before season 1", "試験運用はシーズン 1 の前だけです")
+            number = 0 if trial else last["number"] + 1 if last else 1
             self.db.execute("INSERT INTO seasons(ladder, number, environment, environment_sha256, decay, status, started, ends)"
-                            " VALUES(?,?,?,?,?,'open',?,?)", (environment.ladder, last["number"] + 1 if last else 1,
-                                                              environment.id, environment.sha256, decay, time.time(), ends))
+                            " VALUES(?,?,?,?,?,'open',?,?)", (environment.ladder, number, environment.id, environment.sha256, decay, time.time(), ends))
 
     def close_season(self, ladder):
         """Stop new matches; the season is closed once the running ones end."""

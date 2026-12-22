@@ -29,6 +29,8 @@
    ladder season-open environments/md-2026-12-04.json
    ```
 
+   加 `--trial` 开的是试运行，页面上标明“试运行”，之后的正式赛季从第 1 赛季算起。
+
    `ladder` 在这里代表 `sudo -u ladder env -C /opt/agent-ladder/ladder /opt/agent-ladder/venv/bin/python -m ladder_server --data /var/lib/agent-ladder/ladder`。
 
 ## 位置

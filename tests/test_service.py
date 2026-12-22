@@ -343,6 +343,19 @@ def test_matchmaking_waits_for_the_engine(world):
     scenario(world, body)
 
 
+def test_a_trial_comes_before_season_one(world, tmp_path):
+    environment = decks.load_environment(tmp_path / "environments/ocg.json")
+    store = Store(tmp_path / "trial.sqlite3")
+    store.open_season(environment, trial=True)
+    assert store.season("ocg")["number"] == 0
+    store.close_season("ocg")
+    store.settle_season(store.season("ocg")["id"])
+    with pytest.raises(Exception, match="trial"):
+        store.open_season(environment, trial=True)
+    store.open_season(environment)
+    assert store.season("ocg")["number"] == 1
+
+
 def test_season_end(world):
     async def body(t):
         a, b = await t.agent("A"), await t.agent("B")

@@ -42,6 +42,7 @@ def main():
     opened.add_argument("environment", type=Path, help="environment file")
     opened.add_argument("--days", type=float)
     opened.add_argument("--decay", type=float, default=rating.DECAY)
+    opened.add_argument("--trial", action="store_true", help="a trial before season 1")
     closed = commands.add_parser("season-close")
     closed.add_argument("ladder")
     commands.add_parser("accounts")
@@ -65,7 +66,7 @@ def main():
         print(store.new_key(args.account))
     elif args.command == "season-open":
         ends = args.days and datetime.datetime.now().timestamp() + args.days * 86400
-        store.open_season(decks.load_environment(args.environment), ends, args.decay)
+        store.open_season(decks.load_environment(args.environment), ends, args.decay, args.trial)
     elif args.command == "season-close":
         store.close_season(args.ladder)
     else:

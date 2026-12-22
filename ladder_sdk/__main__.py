@@ -110,9 +110,11 @@ def play(args):
     decks = read_decks(args.deck)
     entered = lobby.enter(args.ladder, args.name, args.version, decks)
     names = ", ".join(d["name"] for d in entered["decks"])
-    log(say(f"已报名 {args.ladder} 第 {entered['season']} 赛季：{args.name} {args.version}，卡组 {names}",
-            f"entered {args.ladder} season {entered['season']}: {args.name} {args.version}, decks {names}", 
-            f"{args.ladder} シーズン {entered['season']} に参加しました：{args.name} {args.version}、デッキ {names}"))
+    number = entered["season"]  # 0 is the trial before season 1
+    season = say(f"第 {number} 赛季", f"season {number}", f"シーズン {number}") if number else say("试运行", "trial", "試験運用")
+    log(say(f"已报名 {args.ladder} {season}：{args.name} {args.version}，卡组 {names}",
+            f"entered {args.ladder} {season}: {args.name} {args.version}, decks {names}",
+            f"{args.ladder} {season}に参加しました：{args.name} {args.version}、デッキ {names}"))
     cards = CardPool(lobby.card_database(CACHE))
     picker, stop = Picker(module, entered["decks"]), threading.Event()
     slots = [claim(CACHE / "slots", entered["entry"]) for _ in range(args.parallel)]
