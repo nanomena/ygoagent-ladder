@@ -1,4 +1,4 @@
-"""Assemble the SDK zip for participants: ladder_sdk, its guides and the example agent. Standard library only."""
+"""Assemble the SDK zip for participants: ladder_sdk, its guides, the license and the example agent. Standard library only."""
 
 import argparse
 import hashlib
@@ -11,7 +11,7 @@ GUIDES = ("README.md", "README.en.md", "README.ja.md")
 
 
 def contents():
-    found = {"example_agent.py": ROOT / "example_agent.py"}
+    found = {name: ROOT / name for name in ("example_agent.py", "LICENSE")}
     for path in (ROOT / "ladder_sdk").rglob("*"):
         if path.is_file() and "__pycache__" not in path.parts:
             name = path.relative_to(ROOT).as_posix()
