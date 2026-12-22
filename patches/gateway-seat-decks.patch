@@ -1,0 +1,323 @@
+diff --git a/pvp/deck.py b/pvp/deck.py
+index 50ec3b5..8b708a3 100644
+--- a/pvp/deck.py
++++ b/pvp/deck.py
+@@ -28,6 +28,14 @@ class FixedDeck:
+     payload: bytes
+     payload_sha256: str
+ 
++    def card_lists(self) -> dict[str, object]:
++        return {
++            "name": self.name,
++            "main": list(self.main),
++            "extra": list(self.extra),
++            "side": list(self.side),
++        }
++
+     def public_metadata(self) -> dict[str, object]:
+         return {
+             "name": self.name,
+@@ -114,3 +122,29 @@ def load_ydk(path: Path) -> FixedDeck:
+         payload=payload,
+         payload_sha256=hashlib.sha256(payload).hexdigest(),
+     )
++
++
++def seat_deck(value: object) -> FixedDeck:
++    """One player's deck for one session, given as lists of card codes."""
++    if not isinstance(value, dict):
++        raise ValueError("a seat deck must be an object")
++    name = value.get("name")
++    if not isinstance(name, str) or not 0 < len(name.strip()) <= 80:
++        raise ValueError("a seat deck needs a name of 1 to 80 characters")
++    sections = {}
++    for section, low, high in (("main", 40, 60), ("extra", 0, 15), ("side", 0, 15)):
++        cards = value.get(section, [])
++        if (
++            not isinstance(cards, list)
++            or not low <= len(cards) <= high
++            or any(type(code) is not int or not 0 < code <= 0xFFFFFFFF for code in cards)
++        ):
++            raise ValueError(f"a seat deck has an invalid {section} section")
++        sections[section] = tuple(cards)
++    canonical = _canonical_bytes(**sections)
++    payload = P.deck_payload(*(list(sections[key]) for key in ("main", "extra", "side")))
++    digest = hashlib.sha256(canonical).hexdigest()
++    return FixedDeck(
++        path=Path(name), name=name.strip(), source_sha256=digest, canonical_sha256=digest,
++        payload=payload, payload_sha256=hashlib.sha256(payload).hexdigest(), **sections,
++    )
+diff --git a/pvp/server.py b/pvp/server.py
+index d4d2613..419d2d5 100644
+--- a/pvp/server.py
++++ b/pvp/server.py
+@@ -38,7 +38,7 @@ import zipfile
+ from aiohttp import ClientError, ClientSession, ClientTimeout, web
+ 
+ from . import protocol as P
+-from .deck import FixedDeck, load_ydk
++from .deck import FixedDeck, load_ydk, seat_deck
+ from .replay import evrp_duel_to_yrp3d, yrp2_identity
+ 
+ 
+@@ -464,6 +464,7 @@ def public_session(session: dict[str, Any]) -> dict[str, Any]:
+     result.pop("credentials", None)
+     result.pop("callback", None)
+     result.pop("seed", None)
++    result.pop("seat_decks", None)
+     result.pop("replay_source_ordinals", None)
+     result.pop("replay_conflicts", None)
+     result.pop("replay_supplements", None)
+@@ -734,6 +735,13 @@ class PvpStore:
+             raise ValueError("continuous_series must be boolean")
+         if continuous and seed is None:
+             raise ValueError("continuous series requires a seed")
++        seat_decks = body.get("decks")
++        if seat_decks is not None:
++            if not isinstance(seat_decks, dict) or set(seat_decks) != {"a", "b"}:
++                raise ValueError("decks must give one deck to each of a and b")
++            seat_decks = {
++                side: seat_deck(seat_decks[side]).card_lists() for side in ("a", "b")
++            }
+         timestamp = now()
+         room_command = f"p{session_id[2:]},{'m,' if continuous else ''}{format_name}"
+         if len(room_command) > 19:
+@@ -769,6 +777,8 @@ class PvpStore:
+             # and is the authoritative audit mapping for the game result.
+             "engine_seats": {},
+             "players": names,
++            "seat_decks": seat_decks,
++            "turn_count": 0,
+             "credentials": credentials,
+             "connections": {
+                 "a": {
+@@ -2015,6 +2025,7 @@ class PvpStore:
+             "engine_winner": engine_winner,
+             "engine_seats": copy.deepcopy(session.get("engine_seats", {})),
+             "reason": reason,
++            "turns": session.get("turn_count") or None,
+             "recorded_at": now(),
+             "replay_wait_until": (
+                 now() + REPLAY_WAIT_SECONDS
+@@ -2069,6 +2080,7 @@ class PvpStore:
+             session["engine_seats"] = {}
+             session["result"] = None
+             session["replay"] = None
++            session["turn_count"] = 0
+             session["game_started"] = False
+ 
+     def seal(self, session_id: str, reason: str = "") -> dict[str, Any]:
+@@ -2265,7 +2277,8 @@ class RoomProvisioningRegistry:
+             "full_spectator": True,
+             "time_limit": TOURNAMENT_TIME_LIMIT_SECONDS,
+             "fixed_deck": (
+-                fixed_deck.public_metadata() if fixed_deck else None
++                fixed_deck.public_metadata()
++                if fixed_deck and not session.get("seat_decks") else None
+             ),
+             "created_at": session["created_at"],
+         }
+@@ -2340,13 +2353,27 @@ class PvpApplication:
+             if changed:
+                 self.store._save(session)
+ 
+-    def ensure_fixed_deck_session(self, session: dict[str, Any]) -> bool:
++    def session_decks(self, session: dict[str, Any]) -> dict[str, FixedDeck] | None:
++        """The deck each player side must use: its own, else the shared one."""
++        own = session.get("seat_decks")
++        if own:
++            return {side: seat_deck(own[side]) for side in ("a", "b")}
+         if self.fixed_deck is None:
++            return None
++        return {"a": self.fixed_deck, "b": self.fixed_deck}
++
++    def ensure_fixed_deck_session(self, session: dict[str, Any]) -> bool:
++        decks = self.session_decks(session)
++        if decks is None:
+             return False
+         changed = False
+-        metadata = self.fixed_deck.public_metadata()
+-        if session.get("fixed_deck") != metadata:
+-            session["fixed_deck"] = metadata
++        field = "seat_deck_metadata" if session.get("seat_decks") else "fixed_deck"
++        metadata = (
++            {side: deck.public_metadata() for side, deck in decks.items()}
++            if session.get("seat_decks") else decks["a"].public_metadata()
++        )
++        if session.get(field) != metadata:
++            session[field] = metadata
+             changed = True
+         replacements = session.setdefault("deck_replacements", {})
+         for side in ("a", "b"):
+@@ -2355,24 +2382,25 @@ class PvpApplication:
+                     "replacement_count": 0,
+                     "first_submitted_payload_sha256": None,
+                     "submitted_payload_sha256": None,
+-                    "target_payload_sha256": self.fixed_deck.payload_sha256,
+-                    "target_deck_sha256": self.fixed_deck.canonical_sha256,
++                    "target_payload_sha256": decks[side].payload_sha256,
++                    "target_deck_sha256": decks[side].canonical_sha256,
+                     "last_replaced_at": None,
+                 }
+                 changed = True
+         return changed
+ 
+     def fixed_deck_ready(self, session: dict[str, Any]) -> bool:
+-        if self.fixed_deck is None:
++        decks = self.session_decks(session)
++        if decks is None:
+             return True
+         replacements = session.get("deck_replacements") or {}
+         return all(
+             isinstance(replacements.get(side), dict)
+             and replacements[side].get("replacement_count", 0) >= 1
+             and replacements[side].get("target_payload_sha256")
+-            == self.fixed_deck.payload_sha256
++            == decks[side].payload_sha256
+             and replacements[side].get("target_deck_sha256")
+-            == self.fixed_deck.canonical_sha256
++            == decks[side].canonical_sha256
+             for side in ("a", "b")
+         )
+ 
+@@ -2382,7 +2410,8 @@ class PvpApplication:
+         side: str,
+         submitted_payload: bytes,
+     ) -> None:
+-        if self.fixed_deck is None:
++        decks = self.session_decks(session)
++        if decks is None:
+             return
+         if side not in ("a", "b"):
+             raise ValueError("fixed deck replacement requires a player side")
+@@ -2394,8 +2423,8 @@ class PvpApplication:
+                 audit["first_submitted_payload_sha256"] = submitted_hash
+             audit["submitted_payload_sha256"] = submitted_hash
+             audit["replacement_count"] += 1
+-            audit["target_payload_sha256"] = self.fixed_deck.payload_sha256
+-            audit["target_deck_sha256"] = self.fixed_deck.canonical_sha256
++            audit["target_payload_sha256"] = decks[side].payload_sha256
++            audit["target_deck_sha256"] = decks[side].canonical_sha256
+             audit["last_replaced_at"] = now()
+             self.store._save(session)
+ 
+@@ -2814,6 +2843,7 @@ class PvpApplication:
+             "engine_winner": result.get("engine_winner"),
+             "engine_seats": copy.deepcopy(session.get("engine_seats", {})),
+             "reason": result["reason"],
++            "turns": result.get("turns"),
+             "seed": copy.deepcopy(session.get("seed")),
+             "seed_mode": session.get("seed_mode"),
+             "seat_plan": copy.deepcopy(session.get("seat_plan")),
+@@ -2823,6 +2853,9 @@ class PvpApplication:
+             "replay": copy.deepcopy(replay),
+             "replay_missing_after_timeout": replay_fallback,
+             "fixed_deck": copy.deepcopy(session.get("fixed_deck")),
++            "seat_deck_metadata": copy.deepcopy(
++                session.get("seat_deck_metadata")
++            ),
+             "deck_replacements": copy.deepcopy(
+                 session.get("deck_replacements", {})
+             ),
+@@ -3303,13 +3336,13 @@ class NativeGateway:
+                 opcode == P.UPDATE_DECK
+                 and role == "player"
+                 and side in ("a", "b")
+-                and self.application.fixed_deck is not None
++                and (decks := self.application.session_decks(session)) is not None
+             ):
+                 await self.application.record_deck_replacement(
+                     session, side, payload
+                 )
+                 raw = P.packet(
+-                    P.UPDATE_DECK, self.application.fixed_deck.payload
++                    P.UPDATE_DECK, decks[side].payload
+                 )
+             writer.write(raw)
+             await writer.drain()
+@@ -3365,6 +3398,13 @@ class NativeGateway:
+                 if role == "player":
+                     async with self.application.lock:
+                         self.application.store.observe_start(session, side, payload)
++                        if payload[:1] == b"\x28":  # MSG_NEW_TURN
++                            relay_state["turns"] = relay_state.get("turns", 0) + 1
++                            session["turn_count"] = max(
++                                session.get("turn_count") or 0, relay_state["turns"]
++                            )
++                        elif payload[:1] == b"\x04":  # MSG_START
++                            relay_state["turns"] = 0
+                 result = P.win_from_game_message(payload)
+                 if result is not None and role == "player":
+                     if session.get("continuous_series"):
+diff --git a/pvp/test_seat_decks.py b/pvp/test_seat_decks.py
+new file mode 100644
+index 0000000..f41f140
+--- /dev/null
++++ b/pvp/test_seat_decks.py
+@@ -0,0 +1,66 @@
++"""Each player side of a session can have its own deck."""
++
++import asyncio
++import hashlib
++from pathlib import Path
++
++import pytest
++
++from pvp import protocol as P
++from pvp.deck import load_ydk, seat_deck
++from pvp.server import PvpApplication, public_session
++
++ROOT = Path(__file__).resolve().parents[1]
++A = {"name": "deck a", "main": list(range(1000, 1040)), "extra": [2000], "side": []}
++B = {"name": "deck b", "main": list(range(3000, 3060)), "extra": [], "side": []}
++
++
++def body(**extra):
++    return {
++        "room_id": "r", "match_id": "m", "game_number": 1, "seat_plan": {"a": 0, "b": 1},
++        "players": {"a": {"name": "A"}, "b": {"name": "B"}}, "seed": [1] * 8,
++        "continuous_series": True, "format": "nc", **extra,
++    }
++
++
++def application(tmp_path, fixed=None):
++    return PvpApplication(tmp_path, "key", "127.0.0.1", 1, fixed_deck=fixed)
++
++
++def test_each_side_gets_its_own_deck(tmp_path):
++    app = application(tmp_path, ROOT / "decks/SkyStriker.ydk")
++    session = app.store.create(body(decks={"a": A, "b": B}), "127.0.0.1", 1, "", "")
++    app.ensure_fixed_deck_session(session)
++    assert app.session_decks(session)["a"].payload == P.deck_payload(A["main"], A["extra"], [])
++    assert app.session_decks(session)["b"].payload == P.deck_payload(B["main"], [], [])
++    assert not app.fixed_deck_ready(session)
++    asyncio.run(app.record_deck_replacement(session, "a", b"x"))
++    assert not app.fixed_deck_ready(session)
++    asyncio.run(app.record_deck_replacement(session, "b", b"y"))
++    assert app.fixed_deck_ready(session)
++    audit = session["deck_replacements"]
++    assert audit["a"]["target_deck_sha256"] != audit["b"]["target_deck_sha256"]
++    assert audit["b"]["submitted_payload_sha256"] == hashlib.sha256(b"y").hexdigest()
++    # a restart reads the same decks back; the public view never lists the cards
++    again = application(tmp_path).store.sessions[session["id"]]
++    assert app.session_decks(again)["b"].main == tuple(B["main"])
++    assert "seat_decks" not in public_session(session)
++
++
++def test_shared_deck_still_works(tmp_path):
++    app = application(tmp_path, ROOT / "decks/SkyStriker.ydk")
++    session = app.store.create(body(), "127.0.0.1", 1, "", "")
++    app.ensure_fixed_deck_session(session)
++    shared = load_ydk(ROOT / "decks/SkyStriker.ydk")
++    assert session["fixed_deck"] == shared.public_metadata()
++    assert app.session_decks(session)["a"].payload == shared.payload
++
++
++@pytest.mark.parametrize("change", [
++    {"main": [1] * 39}, {"main": [1] * 61}, {"extra": [1] * 16}, {"main": [0] * 40}, {"main": ["1"] * 40}, {"name": ""},
++])
++def test_bad_decks_are_refused(tmp_path, change):
++    with pytest.raises(ValueError):
++        seat_deck({**A, **change})
++    with pytest.raises(ValueError):
++        application(tmp_path).store.create(body(decks={"a": {**A, **change}, "b": B}), "127.0.0.1", 1, "", "")

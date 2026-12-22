@@ -1,0 +1,10 @@
+[Unit]
+Description=Agent ladder: renew the certificate (it lasts six days)
+
+[Timer]
+OnCalendar=*-*-* 00/6:35
+RandomizedDelaySec=20m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,50 @@
+# 部署与运维
+
+## 安装
+
+目标机器：Ubuntu，对外开放 TCP 80、443、6009。需要 nginx、sqlite3、rsync，`/opt/node` 里的 Node 24.14.0，`/opt/certbot` 里的 certbot 5 以上（IP 证书需要）。
+
+1. 准备网关和引擎。网关在 [`ygo-model-duel-server`](https://github.com/zwdmw/ygo-model-duel-server) 里（基于提交 `b4ce07a`），引擎由它的脚本下载并解到 `runtime/evolution`：
+
+   ```
+   cd ygo-model-duel-server
+   python tools/fetch_runtime.py tournament
+   bash tools/setup_tournament_engine.sh
+   patch -p1 < ../agent-ladder/patches/gateway-seat-decks.patch
+   patch -p1 < ../agent-ladder/patches/engine-replay-per-game.patch
+   (cd runtime/evolution && pnpm add koishipro-core.js@2.0.1)
+   ```
+
+2. 安装，第三个参数只在第一次安装或引擎有变化时需要：
+
+   ```
+   sudo bash deploy/install.sh 公网IP ygo-model-duel-server目录 [ygo-model-duel-server/runtime/evolution目录]
+   ```
+
+   脚本可以重复执行，不覆盖数据和密钥。`ROOMS` 环境变量是同时进行的比赛数，默认 6。
+
+3. 开赛季：
+
+   ```
+   ladder season-open environments/md-2026-12-04.json
+   ```
+
+   `ladder` 在这里代表 `sudo -u ladder env -C /opt/agent-ladder/ladder /opt/agent-ladder/venv/bin/python -m ladder_server --data /var/lib/agent-ladder/ladder`。
+
+## 位置
+
+| 路径 | 内容 |
+|---|---|
+| `/opt/agent-ladder` | 程序：`engine`、`gateway`、`ladder`，`ENGINE` 文件记录引擎、脚本和卡片的版本 |
+| `/var/lib/agent-ladder/ladder` | 数据库、录像、卡图、备份 |
+| `/etc/agent-ladder` | 内部密钥；`admin.key` 是管理员页 `/admin` 的登录密钥 |
+
+服务：`agent-ladder-engine`、`agent-ladder-gateway`、`agent-ladder-web`。每日备份 `agent-ladder-daily.timer` 保留两周；证书 `agent-ladder-cert.timer` 自动续期，IP 证书有效期只有 6 天。引擎只允许本机连接。
+
+## 日常
+
+- 审批、停用、重发 key、暂停匹配、作废比赛、改归类规则、开关赛季都在 `/admin`。命令行可用 `accounts`、`approve`、`disable`、`new-key`、`season-open`、`season-close`。
+- **更新脚本和卡片**：`sudo bash /opt/agent-ladder/ladder/deploy/update-cards.sh`。它先暂停匹配，等进行中的比赛打完再换，然后重启。
+- **更新 ocgcore**：上面的脚本会提示 npm 上有没有新版本。先在引擎的副本里升级并试打，再用 `install.sh` 换上。
+- **换禁卡表**：用 `tools/build_environment.py` 生成新的环境文件，结束旧赛季，用新文件开新赛季。
+- **核对录像**：`node tools/verify_replays.cjs` 用引擎重放录像，和记录的胜者、回合数比较。

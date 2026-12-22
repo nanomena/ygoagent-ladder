@@ -1,0 +1,36 @@
+[Unit]
+Description=Agent ladder: duel engine
+After=network.target
+
+[Service]
+User=ladder
+WorkingDirectory=/var/lib/agent-ladder/engine
+EnvironmentFile=/etc/agent-ladder/keys.env
+Environment=NODE_ENV=production USE_REDIS=false RANK_ENABLED=false RATE_LIMIT_ENABLED=false SIDE_TIMEOUT_MINUTES=3
+Environment=NODE_OPTIONS=--max-old-space-size=512
+Environment=RESOURCES_DIR=/opt/agent-ladder/engine/resources/current
+Environment=MANIFEST_PATH=/opt/agent-ladder/engine/resources.manifest.json
+Environment=RANK_GROUPS_PATH=/opt/agent-ladder/engine/config/rank-groups.json
+Environment=YGO_PROVISIONING_DIR=/var/lib/agent-ladder/gateway/provisioning
+Environment=YGOPRO_PORT=7711 HOST_PORT=17911 HTTP_PORT=17912 WEBSOCKET_PORT=17913 WEBSOCKET_DUEL_PORT=17914 YGOPRO_WEBSOCKET_PORT=17915
+# built again from cards.cdb at every start
+ExecStartPre=/bin/rm -f evolution_cards.db
+# it writes megabytes of log per match, so only errors reach the journal
+ExecStart=/bin/bash -o pipefail -c '/opt/node/bin/node /opt/agent-ladder/engine/dist/src/index.js 2>&1 | grep --line-buffered -iE "error|exception|attempt to"'
+# it listens on every interface, but only this machine may talk to it
+IPAddressDeny=any
+IPAddressAllow=localhost
+LimitNOFILE=8192
+Restart=always
+RestartSec=3
+KillMode=control-group
+TimeoutStopSec=30
+UMask=0027
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/agent-ladder
+
+[Install]
+WantedBy=multi-user.target

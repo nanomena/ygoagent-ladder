@@ -1,0 +1,427 @@
+"""The service against a stand-in gateway: matchmaking, callbacks, scoring, forfeits and voids."""
+
+import asyncio
+import hashlib
+import hmac
+import json
+import sqlite3
+import struct
+import time
+
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+import pytest
+
+from ladder_server import app as service, decks
+from ladder_server.store import Store
+
+KEY = "secret"
+YDK = "#main\n" + "\n".join(str(c) for c in range(1, 15) for _ in range(3)) + "\n#extra\n!side\n"
+
+
+def replay_of(*mains):
+    body = bytes(80) + struct.pack("<4I", 8000, 5, 1, 0)
+    for main in mains:
+        body += struct.pack(f"<I{len(main)}I", len(main), *main) + struct.pack("<I", 0)
+    return b"yrp1" + struct.pack("<7I", 0x1362, 0, 0, len(body), 0, 0, 0) + body
+
+
+class Gateway:
+    def __init__(self):
+        self.sessions, self.closed, self.broken = {}, [], False
+
+    def app(self):
+        app = web.Application()
+        app.add_routes([web.get("/health", self.health), web.post("/api/sessions", self.create), web.get("/api/sessions/{id}", self.get),
+                        web.post("/api/sessions/{id}/close", self.close)])
+        return app
+
+    async def create(self, request):
+        assert request.headers["X-PVP-Internal-Key"] == KEY
+        if self.broken:
+            raise web.HTTPServiceUnavailable()
+        body = await request.json()
+        name = f"s{len(self.sessions) + 1}"
+        self.sessions[name] = {"body": body, "status": "waiting", "connections": {
+            side: {"connected": False, "disconnected_at": None} for side in "ab"}}
+        return web.json_response({"session": {"id": name}, "native": {"player_codes": {"a": name + "a", "b": name + "b"}}})
+
+    async def health(self, _request):
+        return web.json_response({"ok": True})
+
+    async def get(self, request):
+        return web.json_response(self.sessions[request.match_info["id"]])
+
+    async def close(self, request):
+        self.closed.append(request.match_info["id"])
+        return web.json_response({})
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    monkeypatch.setattr(service, "FRESH", -1)
+    monkeypatch.setattr(service, "PLACED", 2)
+    with sqlite3.connect(tmp_path / "cards.cdb") as db:
+        db.execute("CREATE TABLE datas(id, ot, alias, setcode, type, atk)")
+        db.execute("CREATE TABLE texts(id, name)")
+        db.executemany("INSERT INTO datas VALUES(?,3,0,1,33,?)", [(i, i) for i in range(1, 20)])
+    for name in ("environments", "kinds", "web/static", "pvp"):
+        (tmp_path / name).mkdir(parents=True)
+    (tmp_path / "web/index.html").write_text("page")
+    (tmp_path / "ENGINE").write_text("core test")
+    (tmp_path / "kinds/themes.json").write_text(json.dumps({"themes": [
+        {"id": "sixteen", "name": {"zh": "十六", "en": "Sixteen", "ja": "16"}, "cards": [16], "need": 1}]}))
+    (tmp_path / "kinds/series.json").write_text(json.dumps({"1": ["一", "One", "1"]}))
+    for ladder in ("md", "ocg"):
+        (tmp_path / f"environments/{ladder}.json").write_text(json.dumps({
+            "schema": "agent_ladder_environment/1", "id": ladder + "-1", "ladder": ladder, "label": ladder, "list_name": "l",
+            "effective": "2026-12-04", "pool": list(range(1, 20)), "limits": {"15": 0}}))
+    store = Store(tmp_path / "data/ladder.sqlite3")
+    for ladder in ("md", "ocg"):
+        store.open_season(decks.load_environment(tmp_path / f"environments/{ladder}.json"))
+    return tmp_path, store
+
+
+def scenario(world, body, **options):
+    path, store = world
+
+    async def run():
+        gateway = Gateway()
+        async with TestServer(gateway.app()) as backend:
+            ladder = service.Ladder({
+                "data": path / "data", "cards": path / "cards.cdb", "environments": path / "environments", "kinds": path / "kinds", "web": path / "web",
+                "sdk": path / "sdk.zip", "engine": path / "ENGINE", "pvp_url": str(backend.make_url("")).rstrip("/"), "pvp_key": KEY, "pvp_replays": path / "pvp",
+                "public_host": "h", "tcp_port": 6009, "max_rooms": options.get("rooms", 4),
+                "admin_key": "admin-key", "engine_port": backend.port})
+            async with TestClient(TestServer(ladder.app())) as client:
+                await body(Bench(path, store, gateway, ladder, client))
+    asyncio.run(run())
+
+
+class Bench:
+    def __init__(self, path, store, gateway, ladder, client):
+        self.path, self.store, self.gateway, self.ladder, self.client = path, store, gateway, ladder, client
+
+    async def post(self, url, body, key=None, status=200):
+        response = await self.client.post(url, json=body, headers={"Authorization": "Bearer " + key} if key else {})
+        value = await response.json()
+        assert response.status == status, value
+        return value
+
+    async def get(self, url, status=200):
+        response = await self.client.get(url)
+        assert response.status == status
+        return await response.json()
+
+    async def agent(self, name, ladder="md", internal=False):
+        key = (await self.post("/api/register", {"name": "acc " + name, "contact": "member " + name}))["key"]
+        self.store.set_account("acc " + name, status="active", internal=internal)
+        entered = await self.post("/api/enter", {"ladder": ladder, "agent": name, "version": "1",
+                                                 "decks": [{"name": "deck " + name, "ydk": YDK}]}, key)
+        return {"key": key, "entry": entered["entry"], "deck": entered["decks"][0]["digest"], "name": name}
+
+    def wait(self, agent, slot="s"):
+        return self.post("/api/wait", {"entry": agent["entry"], "slot": slot, "deck": agent["deck"]}, agent["key"])
+
+    async def pair(self, one, two):
+        first, second = await asyncio.gather(self.wait(one), self.wait(two))
+        return first["match"], second["match"]
+
+    async def event(self, match, number, winner, replay=None, session=None, sign=KEY, **more):
+        session = session or self.store.match(match)["session"]
+        info = None
+        if replay is not None:
+            file = self.path / "pvp" / f"{match}-{number}-{len(replay)}.yrp"
+            file.write_bytes(replay)
+            info = {"path": str(file), "sha256": hashlib.sha256(replay).hexdigest()}
+        raw = json.dumps({"event_id": f"e{number}", "session_id": session, "match_id": str(match), "game_number": number,
+                          "winner": winner, "reason": 1, "turns": 4, "replay": info, **more}).encode()
+        return await self.client.post("/api/internal/duel-events", data=raw, headers={
+            "X-PVP-Signature": hmac.new(sign.encode(), raw, hashlib.sha256).hexdigest()})
+
+
+MAIN = [c for c in range(1, 15) for _ in range(3)]
+GOOD = replay_of(MAIN, MAIN)
+
+
+def test_a_match_from_pairing_to_the_page(world):
+    async def body(t):
+        a, b = await t.agent("A"), await t.agent("B")
+        one, two = await t.pair(a, b)
+        assert one["id"] == two["id"] and one["code"] != two["code"] and one["goes_first"] != two["goes_first"]
+        assert (await t.wait(a))["match"]["code"] == one["code"]  # a restarted agent gets its match back
+        room = t.gateway.sessions["s1"]["body"]
+        assert room["seat_plan"] == {"a": 0, "b": 1} and room["continuous_series"] and len(room["decks"]["a"]["main"]) == 42
+        reply = await (await t.event(one["id"], 1, "a", GOOD)).json()
+        assert reply["next_game"]["seat_plan"] == {"b": 0, "a": 1} and reply["next_game"]["game_number"] == 2
+        assert reply["next_game"]["seed"] != room["seed"]
+        again = await (await t.event(one["id"], 1, "b", GOOD)).json()  # a repeat changes nothing
+        assert again["next_game"] == reply["next_game"]
+        assert (await t.get("/api/ladders/md"))["matches"] == 0  # half a match is not public
+        assert (await (await t.event(one["id"], 2, "a")).json())["series_finished"]
+        table = await t.get("/api/ladders/md")
+        assert table["matches"] == 1 and [x["games"] for x in table["agents"]] == [2, 2]
+        winner = table["agents"][0]
+        assert winner["elo"] > 1500 > table["agents"][1]["elo"] and winner["first"] == [1, 0, 1] and winner["form"] == ["w", "w"]
+        assert winner["placed"] and winner["decks"][0]["name"]["en"] == "One"
+        await t.event(one["id"], 2, "a", GOOD)  # the late replay is attached, the score is not counted twice
+        assert (await t.get("/api/ladders/md"))["agents"][0]["elo"] == winner["elo"]
+        games = (await t.get("/api/ladders/md/matches"))["matches"][0]["games"]
+        assert [g["replay"] for g in games] == [True, True] and [g["winner"] for g in games] == ["a", "a"]
+        download = await t.client.get(f"/api/replays/{one['id']}-2.yrp")
+        assert await download.read() == GOOD and "attachment" in download.headers["Content-Disposition"]
+        archive = await t.client.get("/api/ladders/md/replays.zip")
+        assert (await archive.read())[:2] == b"PK"
+        page = await t.get(f"/api/ladders/md/agents/{winner['id']}")
+        assert page["rank"] == 1 and len(page["history"]) == 1 and page["opponents"][0]["agent"]["name"] in "AB"
+        assert (await t.get("/api/ladders/ocg"))["matches"] == 0
+        by_deck = await t.get("/api/ladders/md/decks")
+        assert by_deck["decks"][0]["agents"] == 2 and by_deck["decks"][0]["first"] == [1, 0, 2]
+        assert [r["agent"]["name"] for r in by_deck["ranks"]] == [winner["name"], table["agents"][1]["name"]]
+        assert by_deck["ranks"][0]["first"] == [1, 0, 1] and not by_deck["ranks"][0]["placed"]
+        kind = table["decks"][0][0]
+        assert (await t.get(f"/api/ladders/md/matches?deck={kind}"))["total"] == 1
+        assert (await t.get("/api/ladders/md/matches?deck=99"))["total"] == 0
+        cards = await t.client.get("/files/cards.cdb.gz")
+        assert (await cards.read())[:2] == b"\x1f\x8b"
+        assert (await t.client.get("/files/cards.cdb.gz", headers={"If-None-Match": cards.headers["ETag"]})).status == 304
+    scenario(world, body)
+
+
+def test_a_finished_match_is_not_handed_out_again(world):
+    async def body(t):
+        a, b = await t.agent("A"), await t.agent("B")
+        match = (await t.pair(a, b))[0]["id"]
+        asked = asyncio.create_task(t.post("/api/wait", {"entry": a["entry"], "slot": "s", "deck": a["deck"], "done": match}, a["key"]))
+        await asyncio.sleep(0.7)
+        assert not asked.done()
+        for number in (1, 2):
+            await t.event(match, number, "a")
+        again = await t.wait(b)
+        assert again["match"]["id"] == (await asked)["match"]["id"] != match
+    scenario(world, body)
+
+
+def test_deck_types_follow_the_rules_and_change_with_them(world):
+    async def body(t):
+        a, b = await t.agent("A"), await t.agent("B")
+        with_16 = YDK.replace("13\n13\n13", "16\n16\n16")
+        entered = await t.post("/api/enter", {"ladder": "md", "agent": "B", "version": "1", "decks": [{"name": "deck A", "ydk": with_16}]}, b["key"])
+        match = (await t.pair(a, {**b, "deck": entered["decks"][0]["digest"]}))[0]
+        for number in (1, 2):
+            await t.event(match["id"], number, "a")
+        names = lambda answer: sorted(kind["name"]["en"] for kind in answer["decks"])
+        before = await t.get("/api/ladders/md/decks")
+        assert names(before) == ["One", "Sixteen + One"] and len(before["ranks"]) == 2  # a combined type
+        await t.post("/api/admin/login", {"key": "admin-key"})
+        rules = json.loads((await t.get("/api/admin/overview"))["themes"])
+        for bad in ("nonsense", "{}", json.dumps({"themes": [{**rules["themes"][0], "cards": [999]}]})):
+            await t.post("/api/admin/act", {"action": "themes", "text": bad}, status=400)
+        rules["themes"][0]["cards"] = [1]
+        await t.post("/api/admin/act", {"action": "themes", "text": json.dumps(rules)})
+        after = await t.get("/api/ladders/md/decks")
+        assert names(after) == ["Sixteen + One"] and after["decks"][0]["agents"] == 2
+        await t.post("/api/admin/act", {"action": "themes", "text": ""})
+        assert names(await t.get("/api/ladders/md/decks")) == names(before)
+    scenario(world, body)
+
+
+def test_ladders_do_not_mix_and_accounts_do_not_play_themselves(world, monkeypatch):
+    monkeypatch.setattr(service, "WAIT", 2.5)
+
+    async def body(t):
+        a, b = await t.agent("A", "md"), await t.agent("B", "ocg")
+        assert await t.pair(a, b) == (None, None)
+        entered = await t.post("/api/enter", {"ladder": "md", "agent": "A2", "version": "1", "decks": [{"name": "d", "ydk": YDK}]}, a["key"])
+        assert await t.pair(a, {**a, "entry": entered["entry"]}) == (None, None)
+    scenario(world, body)
+
+
+def test_refusals(world):
+    async def body(t):
+        a, b = await t.agent("A"), await t.agent("B")
+        illegal = YDK.replace("14\n14\n14", "15\n14\n14")
+        bad = {"ladder": "md", "agent": "A", "version": "1", "decks": [{"name": "d", "ydk": illegal}]}
+        good = {**bad, "agent": "X", "decks": [{"name": "d", "ydk": YDK}]}
+        assert "最多 0 张" in (await t.post("/api/enter", bad, a["key"], 400))["error"]["zh"]
+        assert "别的账号" in (await t.post("/api/enter", {**bad, "decks": [{"name": "d", "ydk": YDK}]}, b["key"], 400))["error"]["zh"]
+        await t.post("/api/wait", {"entry": a["entry"], "slot": "s"}, b["key"], 400)
+        await t.post("/api/wait", {"entry": a["entry"], "slot": "s"}, "wrong", 401)
+        for name, contact in (("x", ""), ("", "someone"), ("acc A", "someone"), ("x", "Member  a")):  # one account per member
+            await t.post("/api/register", {"name": name, "contact": contact}, status=400)
+        key = (await t.post("/api/register", {"name": "x", "contact": "someone"}))["key"]
+        assert "审批" in (await t.post("/api/enter", good, key, 403))["error"]["zh"]
+        t.store.set_account("x", status="active")
+        await t.post("/api/enter", good, key)
+        t.store.set_account("x", status="disabled")
+        await t.post("/api/enter", good, key, 403)
+        assert key not in json.dumps(t.store.all("SELECT * FROM accounts"))
+    scenario(world, body)
+
+
+def test_the_list_is_checked_again_before_every_match(world):
+    async def body(t):
+        a = await t.agent("A")
+        environment = t.ladder.environments["md-1"]
+        environment.limits[3] = 1  # the list changed after the deck was registered
+        answer = await t.post("/api/wait", {"entry": a["entry"], "slot": "s", "deck": a["deck"]}, a["key"], 400)
+        assert "最多 1 张" in answer["error"]["zh"] and "the limit is 1" in answer["error"]["en"] and "1 枚まで" in answer["error"]["ja"] and t.ladder.waiting == {}
+    scenario(world, body)
+
+
+def test_callbacks_must_be_signed_and_replays_must_hold_the_registered_decks(world):
+    async def body(t):
+        a, b = await t.agent("A"), await t.agent("B")
+        match = (await t.pair(a, b))[0]["id"]
+        assert (await t.event(match, 1, "a", sign="other")).status == 401
+        assert t.store.all("SELECT * FROM games") == []
+        reply = await (await t.event(match, 1, "a", replay_of(MAIN, MAIN[1:] + [16]))).json()
+        assert reply["series_finished"] and t.store.match(match)["void_reason"] == "deck"
+        assert (await t.get("/api/ladders/md"))["matches"] == 0
+        await t.get(f"/api/replays/{match}-1.yrp", 404)
+    scenario(world, body)
+
+
+def test_absent_agents_void_and_dropped_agents_lose(world, monkeypatch):
+    async def body(t):
+        a, b = await t.agent("A"), await t.agent("B")
+        match = (await t.pair(a, b))[0]["id"]
+        await t.ladder.watch()
+        assert t.store.match(match)["status"] == "playing"
+        monkeypatch.setattr(service, "ARRIVE", -1)
+        await t.ladder.watch()
+        assert t.store.match(match)["void_reason"] == "absent" and t.gateway.closed == ["s1"]
+        late = (await t.pair(a, b))[0]["id"]
+        t.gateway.sessions["s2"]["connections"]["b"] = {"connected": True}
+        await t.ladder.watch()  # only b came
+        assert [game["winner"] for game in t.store.all("SELECT winner FROM games WHERE match=?", late)] == ["b", "b"]
+        monkeypatch.setattr(service, "ARRIVE", 90)
+        first, _ = await t.pair(a, b)
+        session = t.gateway.sessions["s3"]
+        session["status"] = "dueling"
+        session["connections"]["a"] = {"connected": False, "disconnected_at": time.time() - 10}
+        session["connections"]["b"] = {"connected": True, "disconnected_at": None}
+        await t.event(first["id"], 1, "a", GOOD)
+        await t.ladder.watch()
+        assert t.store.match(first["id"])["status"] == "playing"  # still allowed to come back
+        session["connections"]["a"]["disconnected_at"] -= 200
+        await t.ladder.watch()
+        games = t.store.all("SELECT winner, reason FROM games WHERE match=? ORDER BY number", first["id"])
+        assert games == [{"winner": "a", "reason": "lp"}, {"winner": "b", "reason": "disconnect"}]
+        third, _ = await t.pair(a, b)
+        t.gateway.sessions["s4"].update(status="dueling", connections={
+            side: {"connected": False, "disconnected_at": time.time() - 500} for side in "ab"})
+        await t.ladder.watch()
+        assert t.store.match(third["id"])["void_reason"] == "fault"  # both gone: a server fault
+    scenario(world, body)
+
+
+def test_rooms_are_limited_and_a_broken_gateway_voids(world, monkeypatch):
+    monkeypatch.setattr(service, "WAIT", 2.5)
+
+    async def body(t):
+        people = [await t.agent(name) for name in "ABCD"]
+        answers = await asyncio.gather(*(t.wait(p) for p in people))
+        assert sum(x["match"] is not None for x in answers) == 2
+        t.ladder.config["max_rooms"] = 9
+        t.ladder.held_until = 0
+        t.gateway.broken = True
+        idle = [p for p, x in zip(people, answers) if x["match"] is None]
+        assert await t.pair(*idle) == (None, None)
+        assert t.store.one("SELECT COUNT(*) AS n FROM matches WHERE void_reason='room'")["n"] >= 1
+    scenario(world, body, rooms=1)
+
+
+def test_matchmaking_waits_for_the_engine(world):
+    async def body(t):
+        a, b = await t.agent("A"), await t.agent("B")
+        port, t.ladder.config["engine_port"] = t.ladder.config["engine_port"], 1
+        assert await t.pair(a, b) == (None, None)
+        assert not t.store.playing() and t.ladder.held_until > time.time()
+        t.ladder.config["engine_port"], t.ladder.held_until = port, 0
+        assert (await t.pair(a, b))[0]
+    scenario(world, body)
+
+
+def test_season_end(world):
+    async def body(t):
+        a, b = await t.agent("A"), await t.agent("B")
+        match = (await t.pair(a, b))[0]["id"]
+        t.store.close_season("md")
+        await t.ladder.seasons()
+        assert t.store.season("md")["status"] == "closing"  # waits for the running match
+        for number in (1, 2):
+            await t.event(match, number, "a")
+        assert (await t.wait(a))["season"] == "closing"
+        await t.ladder.seasons()
+        assert t.store.season("md")["status"] == "closed"
+        environment = next(e for e in t.ladder.environments.values() if e.ladder == "md")
+        t.store.open_season(environment)
+        assert t.store.season("md")["number"] == 2 and (await t.get("/api/ladders/md"))["matches"] == 0
+    scenario(world, body)
+
+
+def test_requests_nobody_approves_expire(world):
+    async def body(t):
+        a = await t.agent("A")
+        for name in "XY":
+            await t.post("/api/register", {"name": name, "contact": "member " + name})
+        t.store.db.execute("UPDATE accounts SET created=created-90000 WHERE name IN ('acc A', 'X')")
+        await t.ladder.accounts()
+        assert {x["name"] for x in t.store.all("SELECT name FROM accounts")} == {"Y", "acc A"}
+        await t.post("/api/register", {"name": "X", "contact": "member X"})
+        assert t.store.account(a["key"])
+    scenario(world, body)
+
+
+def test_admin(world):
+    async def body(t):
+        act = lambda status=200, **what: t.post("/api/admin/act", what, status=status)
+        await t.get("/api/admin/overview", 401)
+        await act(401, action="pause")
+        await t.post("/api/admin/login", {"key": "admin"}, status=400)
+        a, b = await t.agent("A"), await t.agent("B")
+        await t.client.get("/api/admin/overview", headers={"Authorization": "Bearer " + a["key"]})
+        await t.get("/api/admin/overview", 401)
+        await t.post("/api/admin/login", {"key": "admin-key"})
+        match = (await t.pair(a, b))[0]["id"]
+        seen = await t.get("/api/admin/overview")
+        assert seen["gateway_up"] and seen["engine_up"] and [m["id"] for m in seen["playing"]] == [match]
+        assert {x["name"] for x in seen["accounts"]} == {"acc A", "acc B"}
+        text = json.dumps(seen)
+        assert "hash" not in text and a["key"] not in text and "s1a" not in text  # neither keys nor room codes
+        await act(action="void", id=match)
+        assert t.store.match(match)["void_reason"] == "admin"
+        headers = {"X-Real-IP": "192.0.2.7"}
+        for name in "CD":
+            await t.client.post("/api/register", json={"name": name, "contact": "member " + name}, headers=headers)
+        waiting = (await t.get("/api/admin/overview"))["accounts"][:2]
+        assert [(x["name"], x["status"], x["same_network"]) for x in waiting] == [("C", "pending", ["D"]), ("D", "pending", ["C"])]
+        assert "192.0.2.7" not in json.dumps(waiting)
+        await act(action="approve", name="C")
+        assert t.store.one("SELECT status FROM accounts WHERE name='C'")["status"] == "active"
+        await act(action="disable", name="acc A")
+        await t.post("/api/wait", {"entry": a["entry"], "slot": "s"}, a["key"], 403)
+        await act(action="approve", name="acc A")
+        fresh = (await act(action="new-key", name="acc A"))["secret"]
+        await t.post("/api/wait", {"entry": a["entry"], "slot": "s"}, a["key"], 401)
+        await act(action="pause")
+        waiting = asyncio.create_task(t.pair({**a, "key": fresh}, b))
+        await asyncio.sleep(2.5)
+        assert t.store.playing() == [] and len((await t.get("/api/admin/overview"))["waiting"]) == 2
+        await act(action="resume")
+        assert (await waiting)[0]
+        await act(action="approve-all")
+        assert not (await t.get("/api/ladders"))["approval"]
+        answer = await t.post("/api/register", {"name": " E  e", "contact": "member E"})
+        assert answer["status"] == "active" and t.store.account(answer["key"])["status"] == "active"
+        await act(action="approve-each")
+        assert (await t.post("/api/register", {"name": "F", "contact": "member F"}))["status"] == "pending"
+        await act(action="season-close", ladder="ocg")
+        await t.ladder.seasons()
+        await act(action="season-open", environment="ocg-1", days=30)
+        assert t.store.season("ocg")["number"] == 2 and t.store.season("ocg")["ends"] > time.time() + 29 * 86400
+        await act(400, action="nonsense")
+        await t.post("/api/admin/logout", {})
+        await t.get("/api/admin/overview", 401)
+    scenario(world, body)

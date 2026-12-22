@@ -1,0 +1,377 @@
+"""SQLite storage. Every change that affects a rating happens in one transaction."""
+
+from contextlib import contextmanager
+import hashlib
+import json
+from pathlib import Path
+import secrets
+import sqlite3
+import time
+
+from . import rating
+from .decks import Refused
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS accounts(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL COLLATE NOCASE,
+  key_hash TEXT UNIQUE NOT NULL, contact TEXT UNIQUE NOT NULL, origin TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'active', 'disabled')),
+  internal INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS seasons(id INTEGER PRIMARY KEY, ladder TEXT NOT NULL, number INTEGER NOT NULL,
+  environment TEXT NOT NULL, environment_sha256 TEXT NOT NULL, decay REAL NOT NULL, first_edge REAL NOT NULL DEFAULT 0,
+  status TEXT NOT NULL CHECK(status IN ('open', 'closing', 'closed')), started REAL NOT NULL, ends REAL, closed REAL,
+  UNIQUE(ladder, number));
+CREATE UNIQUE INDEX IF NOT EXISTS one_running_season ON seasons(ladder) WHERE status != 'closed';
+CREATE TABLE IF NOT EXISTS agents(id INTEGER PRIMARY KEY, account INTEGER NOT NULL REFERENCES accounts(id),
+  name TEXT NOT NULL COLLATE NOCASE, version TEXT NOT NULL, created REAL NOT NULL, UNIQUE(name, version));
+CREATE TABLE IF NOT EXISTS entries(id INTEGER PRIMARY KEY, season INTEGER NOT NULL REFERENCES seasons(id),
+  agent INTEGER NOT NULL REFERENCES agents(id), elo REAL NOT NULL, error REAL NOT NULL, games INTEGER NOT NULL DEFAULT 0,
+  created REAL NOT NULL, UNIQUE(season, agent));
+CREATE TABLE IF NOT EXISTS kinds(id INTEGER PRIMARY KEY, ladder TEXT NOT NULL, key TEXT NOT NULL, name TEXT NOT NULL,
+  icon INTEGER NOT NULL, UNIQUE(ladder, key));
+CREATE TABLE IF NOT EXISTS kind_ratings(season INTEGER NOT NULL REFERENCES seasons(id), kind INTEGER NOT NULL REFERENCES kinds(id),
+  elo REAL NOT NULL, error REAL NOT NULL, PRIMARY KEY(season, kind));
+CREATE TABLE IF NOT EXISTS entry_ratings(entry INTEGER NOT NULL REFERENCES entries(id), kind INTEGER NOT NULL REFERENCES kinds(id),
+  elo REAL NOT NULL, error REAL NOT NULL, PRIMARY KEY(entry, kind));
+CREATE TABLE IF NOT EXISTS decks(id INTEGER PRIMARY KEY, entry INTEGER NOT NULL REFERENCES entries(id),
+  digest TEXT NOT NULL, name TEXT NOT NULL, icon INTEGER NOT NULL, cards TEXT NOT NULL,
+  kind INTEGER NOT NULL REFERENCES kinds(id),
+  used REAL NOT NULL DEFAULT 0, UNIQUE(entry, digest));
+CREATE TABLE IF NOT EXISTS matches(id INTEGER PRIMARY KEY, season INTEGER NOT NULL REFERENCES seasons(id),
+  a INTEGER NOT NULL REFERENCES entries(id), b INTEGER NOT NULL REFERENCES entries(id),
+  deck_a INTEGER NOT NULL REFERENCES decks(id), deck_b INTEGER NOT NULL REFERENCES decks(id),
+  slot_a TEXT NOT NULL, slot_b TEXT NOT NULL, seeds TEXT NOT NULL,
+  engine TEXT NOT NULL, session TEXT, codes TEXT, status TEXT NOT NULL CHECK(status IN ('playing', 'done', 'void')),
+  created REAL NOT NULL, finished REAL, void_reason TEXT,
+  before_a REAL, after_a REAL, error_a REAL, before_b REAL, after_b REAL, error_b REAL);
+CREATE INDEX IF NOT EXISTS matches_by_season ON matches(season, status, id);
+CREATE INDEX IF NOT EXISTS matches_playing ON matches(status) WHERE status = 'playing';
+CREATE INDEX IF NOT EXISTS matches_a ON matches(a, status);
+CREATE INDEX IF NOT EXISTS matches_b ON matches(b, status);
+CREATE TABLE IF NOT EXISTS games(match INTEGER NOT NULL REFERENCES matches(id), number INTEGER NOT NULL,
+  first TEXT NOT NULL CHECK(first IN ('a', 'b')), winner TEXT NOT NULL CHECK(winner IN ('a', 'b', 'draw')),
+  reason TEXT NOT NULL, turns INTEGER, replay_sha256 TEXT, replay_bytes INTEGER, finished REAL NOT NULL,
+  PRIMARY KEY(match, number));
+"""
+GAMES = 2
+PENDING = 200  # requests that may wait for the administrator
+EXPIRES = 86400  # and for how long
+
+
+def hashed(secret):
+    return hashlib.sha256(secret.encode()).hexdigest()
+
+
+class Store:
+    def __init__(self, path):
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(path, isolation_level=None, timeout=30)
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;" + SCHEMA)
+
+    def all(self, sql, *values):
+        return [dict(row) for row in self.db.execute(sql, values)]
+
+    def one(self, sql, *values):
+        row = self.db.execute(sql, values).fetchone()
+        return dict(row) if row else None
+
+    @contextmanager
+    def transaction(self):
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
+        self.db.execute("COMMIT")
+
+    # accounts
+
+    def register(self, name, contact, origin=""):
+        """A new account waits for the administrator. contact: who this is in the group, shown to the administrator only."""
+        name, contact = (" ".join(text.split()) if isinstance(text, str) else "" for text in (name, contact))
+        if not 1 <= len(name) <= 24 or not name.isprintable():
+            raise Refused("账号名要 1 到 24 个字", "an account name has 1 to 24 characters", "アカウント名は 1～24 文字です")
+        if not 2 <= len(contact) <= 40 or not contact.isprintable():
+            raise Refused("请填写你在群里的昵称或号码（2 到 40 个字）", "give your name or number in the group (2 to 40 characters)",
+                          "グループでの名前か番号を入力してください（2～40 文字）")
+        key = "ladder-" + secrets.token_urlsafe(32)
+        with self.transaction():
+            if self.one("SELECT 1 FROM accounts WHERE name=?", name):
+                raise Refused("这个账号名已被使用", "this account name is taken", "このアカウント名は使われています")
+            if self.one("SELECT 1 FROM accounts WHERE contact=?", contact.casefold()):
+                raise Refused("这个群身份已经注册过账号，每人只能有一个账号。丢了 key 请找管理员重发",
+                              "this group member already has an account; one account each. Ask the administrator if you lost your key",
+                              "このメンバーは登録済みです。アカウントは一人一つです。キーをなくした場合は管理者に連絡してください")
+            if self.one("SELECT COUNT(*) AS n FROM accounts WHERE status='pending'")["n"] >= PENDING:
+                raise Refused("等待审批的申请太多，请稍后再试", "too many requests are waiting, try again later",
+                              "承認待ちの申請が多すぎます。しばらくしてから試してください")
+            self.db.execute("INSERT INTO accounts(name, key_hash, contact, origin, created) VALUES(?,?,?,?,?)",
+                            (name, hashed(key), contact.casefold(), origin, time.time()))
+        return key
+
+    def drop_stale_requests(self):
+        """Accounts nobody approved in time; the name and the group identity are free again."""
+        return self.db.execute("DELETE FROM accounts WHERE status='pending' AND created<?", (time.time() - EXPIRES,)).rowcount
+
+    def set_account(self, name, **values):
+        """status: pending, active or disabled; internal: whether its agents may play each other."""
+        for column in values:
+            if column not in ("status", "internal"):
+                raise KeyError(column)
+            if not self.db.execute(f"UPDATE accounts SET {column}=? WHERE name=?", (values[column], name)).rowcount:
+                raise Refused("没有这个账号", "no such account", "このアカウントはありません")
+
+    def new_key(self, name):
+        key = "ladder-" + secrets.token_urlsafe(32)
+        if not self.db.execute("UPDATE accounts SET key_hash=? WHERE name=?", (hashed(key), name)).rowcount:
+            raise Refused("没有这个账号", "no such account", "このアカウントはありません")
+        return key
+
+    def account(self, key):
+        return self.one("SELECT * FROM accounts WHERE key_hash=?", hashed(key))
+
+    # seasons and entries
+
+    def season(self, ladder):
+        """The running season, else the last one."""
+        return self.one("SELECT * FROM seasons WHERE ladder=? ORDER BY status='closed', number DESC LIMIT 1", ladder)
+
+    def open_season(self, environment, ends=None, decay=rating.DECAY):
+        with self.transaction():
+            last = self.one("SELECT number, status FROM seasons WHERE ladder=? ORDER BY number DESC", environment.ladder)
+            if last and last["status"] != "closed":
+                raise Refused("当前赛季还没结束", "the current season is still running", "現在のシーズンがまだ終わっていません")
+            self.db.execute("INSERT INTO seasons(ladder, number, environment, environment_sha256, decay, status, started, ends)"
+                            " VALUES(?,?,?,?,?,'open',?,?)", (environment.ladder, last["number"] + 1 if last else 1,
+                                                              environment.id, environment.sha256, decay, time.time(), ends))
+
+    def close_season(self, ladder):
+        """Stop new matches; the season is closed once the running ones end."""
+        if not self.db.execute("UPDATE seasons SET status='closing' WHERE ladder=? AND status='open'", (ladder,)).rowcount:
+            raise Refused("没有进行中的赛季", "no open season", "開催中のシーズンがありません")
+
+    def settle_season(self, season):
+        with self.transaction():
+            if self.one("SELECT 1 FROM matches WHERE season=? AND status='playing'", season):
+                return False
+            now = time.time()
+            self._refit(season, now)
+            self.db.execute("UPDATE seasons SET status='closed', closed=? WHERE id=? AND status='closing'", (now, season))
+        return True
+
+    def enter(self, account, season, name, version, decks):
+        """Register (or update) an agent version with its decks. decks: [{digest, name, icon, cards, kind: (key, names, icon)}]."""
+        now = time.time()
+        with self.transaction():
+            owner = self.one("SELECT account FROM agents WHERE name=?", name)
+            if owner and owner["account"] != account:
+                raise Refused("这个 agent 名称属于别的账号", "this agent name belongs to another account", "このエージェント名は別のアカウントのものです")
+            self.db.execute("INSERT OR IGNORE INTO agents(account, name, version, created) VALUES(?,?,?,?)",
+                            (account, name, version, now))
+            agent = self.one("SELECT id FROM agents WHERE name=? AND version=?", name, version)["id"]
+            self.db.execute("INSERT OR IGNORE INTO entries(season, agent, elo, error, created) VALUES(?,?,?,?,?)",
+                            (season, agent, rating.CENTER, rating.PRIOR, now))
+            entry = self.one("SELECT id FROM entries WHERE season=? AND agent=?", season, agent)["id"]
+            ladder = self.one("SELECT ladder FROM seasons WHERE id=?", season)["ladder"]
+            for deck in decks:
+                if self.db.execute("UPDATE decks SET name=?, icon=? WHERE entry=? AND digest=?",
+                                   (deck["name"], deck["icon"], entry, deck["digest"])).rowcount:
+                    continue
+                self.db.execute("INSERT INTO decks(entry, digest, name, icon, cards, kind) VALUES(?,?,?,?,?,?)",
+                                (entry, deck["digest"], deck["name"], deck["icon"], json.dumps(deck["cards"]), self._kind(ladder, *deck["kind"])))
+        return entry
+
+    def _kind(self, ladder, key, name, icon):
+        self.db.execute("INSERT INTO kinds(ladder, key, name, icon) VALUES(?,?,?,?) ON CONFLICT(ladder, key) DO UPDATE SET name=excluded.name, icon=excluded.icon",
+                        (ladder, key, json.dumps(name, ensure_ascii=False), icon))
+        return self.one("SELECT id FROM kinds WHERE ladder=? AND key=?", ladder, key)["id"]
+
+    def classify_again(self, classify):
+        """The rules for deck types changed: sort the decks of the running seasons anew and fit those seasons again."""
+        with self.transaction():
+            for deck in self.all("SELECT d.id, d.cards, s.ladder FROM decks d JOIN entries e ON e.id=d.entry "
+                                 "JOIN seasons s ON s.id=e.season WHERE s.status != 'closed'"):
+                self.db.execute("UPDATE decks SET kind=? WHERE id=?",
+                                (self._kind(deck["ladder"], *classify(json.loads(deck["cards"]))), deck["id"]))
+            for season in self.all("SELECT id FROM seasons WHERE status != 'closed'"):
+                self._refit(season["id"], time.time())
+
+    def strength(self, entry, kind):
+        """The expected Elo of an agent with this deck type, for pairing."""
+        row = self.one("SELECT elo FROM entry_ratings WHERE entry=? AND kind=?", entry, kind)
+        if row:
+            return row["elo"]
+        season = self.one("SELECT season, elo FROM entries WHERE id=?", entry)
+        deck = self.one("SELECT elo FROM kind_ratings WHERE season=? AND kind=?", season["season"], kind)
+        return season["elo"] + (deck["elo"] - rating.CENTER if deck else 0)
+
+    def entry(self, entry):
+        return self.one("SELECT e.*, g.name, g.version, g.account, c.internal, s.ladder, s.status AS season_status "
+                        "FROM entries e JOIN agents g ON g.id=e.agent JOIN accounts c ON c.id=g.account "
+                        "JOIN seasons s ON s.id=e.season WHERE e.id=?", entry)
+
+    def next_deck(self, entry, wanted=None):
+        """The deck asked for, else the one that has waited longest."""
+        row = wanted and self.one("SELECT * FROM decks WHERE entry=? AND digest=?", entry, wanted)
+        return row or self.one("SELECT * FROM decks WHERE entry=? ORDER BY used, id LIMIT 1", entry)
+
+    # matches
+
+    def create_match(self, season, a, b, deck_a, deck_b, slot_a, slot_b, seeds, engine):
+        now = time.time()
+        with self.transaction():
+            for deck in (deck_a, deck_b):
+                self.db.execute("UPDATE decks SET used=? WHERE id=?", (now, deck))
+            return self.db.execute(
+                "INSERT INTO matches(season, a, b, deck_a, deck_b, slot_a, slot_b, seeds, engine, status, created) "
+                "VALUES(?,?,?,?,?,?,?,?,?,'playing',?)",
+                (season, a, b, deck_a, deck_b, slot_a, slot_b, json.dumps(seeds), engine, now)).lastrowid
+
+    def set_session(self, match, session, codes):
+        self.db.execute("UPDATE matches SET session=?, codes=? WHERE id=?", (session, json.dumps(codes), match))
+
+    def match(self, match):
+        return self.one("SELECT * FROM matches WHERE id=?", match)
+
+    def playing(self):
+        return self.all("SELECT * FROM matches WHERE status='playing'")
+
+    def match_of_slot(self, slot):
+        return self.one("SELECT * FROM matches WHERE status='playing' AND session IS NOT NULL AND (slot_a=? OR slot_b=?)",
+                        slot, slot)
+
+    def pair_games(self, season):
+        rows = self.all("SELECT a, b, COUNT(*) AS n FROM matches WHERE season=? AND status='done' GROUP BY a, b", season)
+        out = {}
+        for row in rows:
+            pair = frozenset((row["a"], row["b"]))
+            out[pair] = out.get(pair, 0) + GAMES * row["n"]
+        return out
+
+    def void(self, match, reason):
+        return bool(self.db.execute("UPDATE matches SET status='void', void_reason=?, finished=? WHERE id=? AND status='playing'",
+                                    (reason, time.time(), match)).rowcount)
+
+    def record_game(self, match, number, first, winner, reason, turns=None):
+        """True if the game is new. The second game of a match finishes it and refits the season."""
+        now = time.time()
+        with self.transaction():
+            row = self.match(match)
+            if row["status"] != "playing" or number not in range(1, GAMES + 1):
+                return False
+            new = self.db.execute("INSERT OR IGNORE INTO games(match, number, first, winner, reason, turns, finished) "
+                                  "VALUES(?,?,?,?,?,?,?)", (match, number, first, winner, reason, turns, now)).rowcount
+            if self.one("SELECT COUNT(*) AS n FROM games WHERE match=?", match)["n"] == GAMES:
+                self._finish(row, now)
+        return bool(new)
+
+    def set_replay(self, match, number, sha256, size):
+        self.db.execute("UPDATE games SET replay_sha256=?, replay_bytes=? WHERE match=? AND number=? AND replay_sha256 IS NULL",
+                        (sha256, size, match, number))
+
+    def _finish(self, row, now):
+        before = {side: self.one("SELECT elo FROM entries WHERE id=?", row[side])["elo"] for side in "ab"}
+        self.db.execute("UPDATE matches SET status='done', finished=? WHERE id=?", (now, row["id"]))
+        for side in "ab":
+            self.db.execute("UPDATE entries SET games=games+? WHERE id=?", (GAMES, row[side]))
+        self._refit(row["season"], now)
+        after = {side: self.one("SELECT elo, error FROM entries WHERE id=?", row[side]) for side in "ab"}
+        self.db.execute("UPDATE matches SET before_a=?, after_a=?, error_a=?, before_b=?, after_b=?, error_b=? WHERE id=?",
+                        (before["a"], after["a"]["elo"], after["a"]["error"],
+                         before["b"], after["b"]["elo"], after["b"]["error"], row["id"]))
+
+    def refit(self, season):
+        """Also run when the day turns, so that the decay shows without a new match."""
+        with self.transaction():
+            self._refit(season, time.time())
+
+    def _refit(self, season, now):
+        decay = self.one("SELECT decay FROM seasons WHERE id=?", season)["decay"]
+        today = rating.day(now)
+        rows = self.all(
+            "SELECT CASE g.first WHEN 'a' THEN m.a ELSE m.b END AS first, CASE g.first WHEN 'a' THEN da.kind ELSE db.kind END AS first_kind, "
+            "CASE g.first WHEN 'a' THEN m.b ELSE m.a END AS second, CASE g.first WHEN 'a' THEN db.kind ELSE da.kind END AS second_kind, "
+            "CAST((m.finished + ?) / 86400 AS INTEGER) AS day, COUNT(*) AS n, "
+            "SUM(CASE g.winner WHEN 'draw' THEN 0.5 WHEN g.first THEN 1.0 ELSE 0.0 END) AS score "
+            "FROM matches m JOIN games g ON g.match=m.id JOIN decks da ON da.id=m.deck_a JOIN decks db ON db.id=m.deck_b "
+            "WHERE m.season=? AND m.status='done' GROUP BY 1, 2, 3, 4, 5", rating.DAY_OFFSET, season)
+        combinations = sorted({(row[side], row[side + "_kind"]) for row in rows for side in ("first", "second")})
+        entries, kinds = (sorted(set(ids)) for ids in zip(*combinations)) if combinations else ([], [])
+        index = {combination: i for i, combination in enumerate(combinations)}
+        totals = {}
+        for row in rows:
+            weight = decay ** max(0, today - row["day"])
+            total = totals.setdefault((index[row["first"], row["first_kind"]], index[row["second"], row["second_kind"]]), [0.0, 0.0])
+            total[0] += weight * row["score"]
+            total[1] += weight * row["n"]
+        fitted = rating.fit([(entries.index(entry), kinds.index(kind)) for entry, kind in combinations], totals)
+        self.db.executemany("UPDATE entries SET elo=?, error=? WHERE id=?",
+                            [(*value, entry) for value, entry in zip(fitted.agents, entries)])
+        self.db.execute("DELETE FROM kind_ratings WHERE season=?", (season,))
+        self.db.execute("DELETE FROM entry_ratings WHERE entry IN (SELECT id FROM entries WHERE season=?)", (season,))
+        self.db.executemany("INSERT INTO kind_ratings VALUES(?,?,?,?)",
+                            [(season, kind, *value) for value, kind in zip(fitted.kinds, kinds)])
+        self.db.executemany("INSERT INTO entry_ratings VALUES(?,?,?,?)",
+                            [(*combination, *value) for value, combination in zip(fitted.combinations, combinations)])
+        self.db.execute("UPDATE seasons SET first_edge=? WHERE id=?", (fitted.first, season))
+
+    # reading
+
+    def results(self, season):
+        """Per entry: [wins, draws, games] going first and second."""
+        out = {}
+        for side in "ab":
+            for row in self.all(
+                    f"SELECT m.{side} AS entry, g.first='{side}' AS first, COUNT(*) AS n, SUM(g.winner='{side}') AS wins, "
+                    f"SUM(g.winner='draw') AS draws FROM matches m JOIN games g ON g.match=m.id "
+                    f"WHERE m.season=? AND m.status='done' GROUP BY 1, 2", season):
+                total = out.setdefault(row["entry"], {"first": [0, 0, 0], "second": [0, 0, 0]})["first" if row["first"] else "second"]
+                for i, key in enumerate(("wins", "draws", "n")):
+                    total[i] += row[key]
+        return out
+
+    def breakdown(self, entry):
+        """This entry's results per own deck type and per opponent, as {key: {first: [w, d, n], second: ...}}."""
+        rows = self.all(
+            "SELECT m.a=? AS is_a, da.kind AS deck_a, db.kind AS deck_b, m.a, m.b, g.first, g.winner FROM matches m "
+            "JOIN games g ON g.match=m.id JOIN decks da ON da.id=m.deck_a JOIN decks db ON db.id=m.deck_b WHERE m.status='done' AND (m.a=? OR m.b=?)", entry, entry, entry)
+        decks, opponents = {}, {}
+        for row in rows:
+            side, other = ("a", "b") if row["is_a"] else ("b", "a")
+            for table, key in ((decks, row["deck_" + side]), (opponents, row[other])):
+                total = table.setdefault(key, {"first": [0, 0, 0], "second": [0, 0, 0]})["first" if row["first"] == side else "second"]
+                total[0] += row["winner"] == side
+                total[1] += row["winner"] == "draw"
+                total[2] += 1
+        return decks, opponents
+
+    def kind_results(self, season):
+        """Rows of deck type, agent, first or second, games, wins and draws."""
+        return [row for side in "ab" for row in self.all(
+            f"SELECT d.kind, m.{side} AS entry, g.first='{side}' AS first, COUNT(*) AS n, SUM(g.winner='{side}') AS wins, "
+            f"SUM(g.winner='draw') AS draws FROM matches m JOIN games g ON g.match=m.id JOIN decks d ON d.id=m.deck_{side} "
+            f"WHERE m.season=? AND m.status='done' GROUP BY 1, 2, 3", season)]
+
+    def matches(self, season, entry=None, kind=None, before=None, limit=20):
+        where, values = ["m.season=?", "m.status='done'"], [season]
+        if entry:
+            where.append("(m.a=? OR m.b=?)")
+            values += [entry, entry]
+        if kind:
+            where.append("(da.kind=? OR db.kind=?)")
+            values += [kind, kind]
+        joins = "FROM matches m JOIN decks da ON da.id=m.deck_a JOIN decks db ON db.id=m.deck_b WHERE "
+        total = self.one("SELECT COUNT(*) AS n " + joins + " AND ".join(where), *values)["n"]
+        if before:
+            where.append("m.id<?")
+            values.append(before)
+        rows = self.all("SELECT m.* " + joins + " AND ".join(where) + " ORDER BY m.id DESC LIMIT ?", *values, limit)
+        for row in rows:
+            row["games"] = self.all("SELECT * FROM games WHERE match=? ORDER BY number", row["id"])
+        return total, rows
+
+    def history(self, entry):
+        return self.all("SELECT CASE a WHEN ? THEN after_a ELSE after_b END AS elo, CASE a WHEN ? THEN error_a ELSE error_b END "
+                        "AS error, finished FROM matches WHERE status='done' AND (a=? OR b=?) ORDER BY finished, id",
+                        entry, entry, entry, entry)

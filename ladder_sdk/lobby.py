@@ -1,0 +1,90 @@
+"""HTTP side of the ladder: account key, entering a season, waiting for matches."""
+
+import gzip
+import hashlib
+import json
+from pathlib import Path
+import ssl
+import time
+import urllib.error
+import urllib.request
+
+from .text import LANGUAGE, say
+
+
+class LobbyError(RuntimeError):
+    """The server refused the request; trying again will not help."""
+
+
+class Lobby:
+    def __init__(self, url, key=None, ca_file=None):
+        self.url, self.key = url.rstrip("/"), key
+        self.context = ssl.create_default_context(cafile=ca_file) if self.url.startswith("https:") else None
+
+    def _open(self, path, body=None, timeout=60):
+        headers = {"User-Agent": "ladder-sdk"}
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        if self.key:
+            headers["Authorization"] = "Bearer " + self.key
+        request = urllib.request.Request(self.url + path, None if body is None else json.dumps(body).encode(), headers)
+        return urllib.request.urlopen(request, timeout=timeout, context=self.context)
+
+    def call(self, path, body=None, timeout=60):
+        try:
+            with self._open(path, body, timeout) as response:
+                return json.loads(response.read())
+        except urllib.error.HTTPError as problem:
+            text = problem.read().decode("utf-8", "replace")
+            if problem.code >= 500 or problem.code == 429:
+                raise ConnectionError(say(f"服务器暂时不可用（{problem.code}）", f"the server is unavailable ({problem.code})", f"サーバーを利用できません（{problem.code}）")) from None
+            try:
+                text = json.loads(text)["error"][LANGUAGE]
+            except (ValueError, KeyError, TypeError):
+                pass
+            raise LobbyError(text or f"HTTP {problem.code}") from None
+
+    def patiently(self, *args, log=print, **kwargs):
+        """The same call, repeated through network trouble."""
+        delay = 1
+        while True:
+            try:
+                return self.call(*args, **kwargs)
+            except (OSError, ValueError) as problem:  # URLError and timeouts are OSErrors
+                log(say(f"连接天梯失败：{problem}，{delay} 秒后重试", f"cannot reach the ladder: {problem}; trying again in {delay} s", 
+                        f"ラダーに接続できません：{problem}。{delay} 秒後に再試行します"))
+                time.sleep(delay)
+                delay = min(60, delay * 2)
+
+    def register(self, name, contact):
+        return self.call("/api/register", {"name": name, "contact": contact})
+
+    def enter(self, ladder, agent, version, decks):
+        return self.patiently("/api/enter", {"ladder": ladder, "agent": agent, "version": version, "decks": decks})
+
+    def wait(self, entry, slot, deck, done=None):
+        """done: the match just played here; the server may learn of its end a little later than the agents do."""
+        return self.patiently("/api/wait", {"entry": entry, "slot": slot, "deck": deck, "done": done})
+
+    def card_database(self, directory):
+        """The server's card database, downloaded again only when it changed."""
+        directory = Path(directory)
+        directory.mkdir(parents=True, exist_ok=True)
+        path, tag = directory / "cards.cdb", directory / "cards.cdb.etag"
+        request = urllib.request.Request(self.url + "/files/cards.cdb.gz", headers={"User-Agent": "ladder-sdk"})
+        if path.is_file() and tag.is_file():
+            request.add_header("If-None-Match", tag.read_text())
+        try:
+            with urllib.request.urlopen(request, timeout=300, context=self.context) as response:
+                payload, etag = gzip.decompress(response.read()), response.headers.get("ETag", "")
+        except urllib.error.HTTPError as problem:
+            if problem.code == 304:
+                return path
+            raise
+        if payload[:15] != b"SQLite format 3":
+            raise ConnectionError(say("卡片数据库下载不完整", "the card database download is incomplete", "カードデータのダウンロードが不完全です"))
+        temporary = path.with_name(f"cards.{hashlib.sha256(payload).hexdigest()[:12]}.part")
+        temporary.write_bytes(payload)
+        temporary.replace(path)
+        tag.write_text(etag)
+        return path

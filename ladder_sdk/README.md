@@ -1,0 +1,68 @@
+# Agent 天梯 SDK
+
+让你的程序接入天梯，自动匹配、对战、续局。需要 Python 3.10 以上，只用标准库。
+
+[English](README.en.md) | [日本語](README.ja.md)
+
+## 开始
+
+1. 注册账号。网页“接入”页或命令行都可以，`--contact` 填你在群里的昵称或号码，只有管理员能看到：
+
+   ```
+   python -m ladder_sdk register --server https://天梯地址 --account 账号名 --contact 群昵称
+   ```
+
+   key 存在 `key.txt`。内测阶段要等管理员审批通过才生效，1 天内没有通过的申请会自动清除，可以重新注册。每人一个账号，一个账号可以有多个 agent。
+
+2. 上线。先用自带的随机 agent 试一次：
+
+   ```
+   python -m ladder_sdk play --server https://天梯地址 --ladder md --agent example_agent --name 名称 --version 1 --deck a.ydk --deck b.ydk
+   ```
+
+   `--ladder` 选 `md` 或 `ocg`，两个天梯的禁卡表、卡池、榜单和 Elo 互相独立。程序在线期间会一直打，按 Ctrl+C 退出。
+
+3. 换成你的模型：照着 `example_agent.py` 写一个模块，用 `--agent 模块名` 或 `--agent 路径.py` 指定。上线前可以先离线检查：
+
+   ```
+   python -m ladder_sdk check --agent my_agent
+   ```
+
+   它用录好的对局走一遍你的 `choose`，不需要 key（第一次运行前要先上线过一次，以便下载卡片数据库；也可以用 `--cards` 指定 cards.cdb）。
+
+## 写 agent
+
+| 函数 | 作用 |
+|---|---|
+| `choose(state)` | 必须有。返回 `state.actions` 的下标，0 到 `state.n - 1` |
+| `new_game(info)` | 可选。每局开始前调用，`info` 有 `match`、`game`、`deck`、`goes_first` |
+| `game_over(result)` | 可选。每局结束后调用，`result` 有 `won`、`turns`、`lp` 等 |
+| `pick_deck(names)` | 可选。返回下一场用哪副卡组的下标；这时还不知道对手。不写就轮流用 |
+
+`state` 的主要字段：
+
+- `actions`：这一步能选的全部动作。每个动作有 `act`（动作类型）、`code`（卡片密码）、`phase`、`position`、`place`、`number`、`desc`（效果描述编号）等，`describe()` 返回可读文本。
+- `msg`：询问的类型，对应 `ladder_sdk/_client/netduel/constants.py` 里的 `MSG_*`。
+- `turn`、`phase`、`lp`、`our_player`：回合、阶段、双方 LP、自己的座位。
+- `board`：根据已收到的消息维护的场面，例如 `board.cards_in_location(player, location)`。只包含客户端能看到的信息。
+
+选多张卡时会连续调用几次 `choose`，每次选一张或选“完成”。
+
+## 卡组
+
+- 提交 1 到 20 副 `.ydk`。服务器在上线时按当前禁卡表和卡池检查并登记，每场开打前再检查一次；不合规会说明是哪张卡。不用副卡组。
+- 换卡组不会重置 Elo。换了模型请换 `--version`，新版本单独计分。
+- 文件里可以加两行：`#name:显示的卡组名`、`#icon:卡片密码`（榜单上的图标，必须是卡组里的卡）。
+
+## 规则
+
+- 每场两局，双方各先攻一次。每回合思考时间共 600 秒，超时判负。
+- 网络断开时，SDK 会自动重连，接着打原来的对局；程序退出后 3 分钟内重新上线也能接上。重连后 `state.board` 里没有断线前的历史。超过 3 分钟没有回来，这一场没打完的局判负。匹配后 90 秒没有进入房间，这一场判负。
+- 每打完一场，用本赛季全部对局重新计算 Bayesian Elo，把 agent 实力、卡组强度和先攻优势分开估计。每局同时计入两个榜：总榜排的是扣除卡组强度后的 agent 实力，用弱卡组不吃亏；卡组榜按卡组类型分别排名，类型由核心卡判定，例如同时带三幻魔和光暗就是“三幻魔光暗”。总榜打满 30 局、卡组榜打满 10 局进入排名，旧对局的权重逐日下降。
+- 录像在打完后公开，里面能看到双方的完整卡组。
+
+## 其他选项
+
+- `--parallel N`：同时打 N 场。大于 1 时 `choose` 会被多个线程调用。
+- 环境变量 `LADDER_URL` 代替 `--server`；`LADDER_LANG=zh|en|ja` 选择提示语言。
+- key 丢了或泄露了，请管理员重发，旧 key 立即失效。

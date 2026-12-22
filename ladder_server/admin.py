@@ -1,0 +1,158 @@
+"""The administrator's side: one overview and a few actions, behind a key of its own."""
+
+import asyncio
+from collections import deque
+import hmac
+import json
+import logging
+import os
+from pathlib import Path
+import secrets
+import shutil
+import time
+
+from aiohttp import ClientError, web
+
+from .decks import Refused
+
+LOG = logging.getLogger("ladder")
+SESSION = 12 * 3600
+
+
+class Recent(logging.Handler):
+    """The last lines of the log, for the page."""
+
+    def __init__(self):
+        super().__init__(logging.INFO)
+        self.lines = deque(maxlen=200)
+
+    def emit(self, record):
+        self.lines.append({"time": record.created, "level": record.levelname, "text": record.getMessage()[:500]})
+
+
+class Admin:
+    def __init__(self, ladder, key):
+        self.ladder, self.store, self.key = ladder, ladder.store, key
+        self.sessions = {}
+        self.recent = Recent()
+        LOG.addHandler(self.recent)
+
+    def routes(self):
+        return [web.get("/admin", self.page), web.post("/api/admin/login", self.login), web.post("/api/admin/logout", self.logout),
+                web.get("/api/admin/overview", self.overview), web.post("/api/admin/act", self.act)]
+
+    def allow(self, request):
+        token = request.cookies.get("admin", "")
+        if self.sessions.get(token, 0) < time.time():
+            self.sessions.pop(token, None)
+            raise web.HTTPUnauthorized(text=json.dumps({"error": {
+                "zh": "请先登录", "en": "log in first", "ja": "先にログインしてください"}}), content_type="application/json")
+
+    async def page(self, _request):
+        return web.FileResponse(Path(self.ladder.config["web"]) / "admin.html", headers={
+            "Cache-Control": "no-cache", "Content-Security-Policy": "frame-ancestors 'none'"})
+
+    async def login(self, request):
+        body = await request.json()
+        if not hmac.compare_digest(str(body["key"]).strip().encode(), self.key.encode()):
+            await asyncio.sleep(1)
+            LOG.warning("admin: a login with a wrong key")
+            raise Refused("密钥不对", "wrong key", "キーが違います")
+        now = time.time()
+        self.sessions = {token: until for token, until in self.sessions.items() if until > now}
+        token = secrets.token_urlsafe(32)
+        self.sessions[token] = now + SESSION
+        response = web.json_response({"ok": True})
+        response.set_cookie("admin", token, max_age=SESSION, path="/api/admin", httponly=True, samesite="Strict",
+                            secure=request.headers.get("X-Forwarded-Proto") == "https")
+        return response
+
+    async def logout(self, request):
+        self.sessions.pop(request.cookies.get("admin", ""), None)
+        return web.json_response({"ok": True})
+
+    # reading
+
+    async def gateway_up(self):
+        try:
+            return await self.ladder.gateway("GET", "/health") is not None
+        except (ClientError, OSError, asyncio.TimeoutError, ValueError):
+            return False
+
+    def machine(self):
+        memory = dict(line.split(":", 1) for line in Path("/proc/meminfo").read_text().splitlines())
+        size = lambda name: int(memory[name].split()[0]) * 1024
+        disk = shutil.disk_usage(self.ladder.data)
+        database = sum(path.stat().st_size for path in self.ladder.data.glob("ladder.sqlite3*"))
+        backups = sorted((self.ladder.data / "backups").glob("*.sqlite3"))
+        return {"load": os.getloadavg()[0], "cpus": os.cpu_count(), "memory_used": size("MemTotal") - size("MemAvailable"),
+                "memory_total": size("MemTotal"), "disk_used": disk.used, "disk_total": disk.total, "database": database,
+                "backup": backups[-1].stat().st_mtime if backups else None,
+                **self.store.one("SELECT COUNT(replay_sha256) AS replays, COALESCE(SUM(replay_bytes), 0) AS replay_bytes FROM games")}
+
+    async def overview(self, request):
+        self.allow(request)
+        engine, gateway = await asyncio.gather(self.ladder.engine_up(), self.gateway_up())
+        matches = ("SELECT m.id, s.ladder, ga.name AS a, gb.name AS b, m.created, m.finished, m.void_reason, "
+                   "(SELECT COUNT(*) FROM games g WHERE g.match=m.id) AS games FROM matches m JOIN seasons s ON s.id=m.season "
+                   "JOIN entries ea ON ea.id=m.a JOIN entries eb ON eb.id=m.b JOIN agents ga ON ga.id=ea.agent "
+                   "JOIN agents gb ON gb.id=eb.agent WHERE m.status=? ORDER BY m.id DESC LIMIT ?")
+        accounts = self.store.all("SELECT id, name, contact, origin, internal, status, created FROM accounts ORDER BY status!='pending', id")
+        shared = {}
+        for account in accounts:
+            shared.setdefault(account["origin"], []).append(account["name"])
+        for account in accounts:
+            origin = account.pop("origin")
+            account["same_network"] = [name for name in shared[origin] if name != account["name"]] if origin else []
+            account["agents"] = [f"{r['name']} {r['version']}" for r in self.store.all(
+                "SELECT name, version FROM agents WHERE account=? ORDER BY id", account["id"])]
+        environments = [{"id": e.id, "ladder": e.ladder, "effective": e.effective, "pool": len(e.pool), "limits": len(e.limits),
+                         "no_script": len(e.no_script)} for e in self.ladder.environments.values()]
+        return web.json_response({
+            "now": time.time(), "engine": self.ladder.engine, "engine_up": engine, "gateway_up": gateway,
+            "paused": self.ladder.switch("PAUSE"), "auto_approve": self.ladder.switch("AUTO_APPROVE"), "rooms": self.ladder.config["max_rooms"], "machine": self.machine(),
+            "waiting": [{"ladder": entry["ladder"], "agent": f"{entry['name']} {entry['version']}", "deck": deck["name"]}
+                        for entry, deck, *_ in self.ladder.waiting.values()],
+            "playing": self.store.all(matches, "playing", 100), "void": self.store.all(matches, "void", 30),
+            "accounts": accounts,
+            "seasons": self.store.all("SELECT s.ladder, s.number, s.environment, s.status, s.started, s.ends, s.decay, "
+                                      "(SELECT COUNT(*) FROM matches m WHERE m.season=s.id AND m.status='done') AS matches, "
+                                      "(SELECT COUNT(*) FROM matches m WHERE m.season=s.id AND m.status='void') AS void "
+                                      "FROM seasons s ORDER BY s.id DESC"),
+            "themes": self.ladder.kinds.text(), "themes_changed": self.ladder.kinds.changed.exists(),
+            "environments": environments, "log": list(self.recent.lines)[::-1]})
+
+    # actions
+
+    async def act(self, request):
+        self.allow(request)
+        if request.content_type != "application/json":
+            raise web.HTTPUnsupportedMediaType()
+        body = await request.json()
+        action, answer = body["action"], {"ok": True}
+        if action == "new-key":
+            answer["secret"] = self.store.new_key(body["name"])
+        elif action in ("approve", "disable"):
+            self.store.set_account(body["name"], status="active" if action == "approve" else "disabled")
+        elif action in ("internal", "external"):
+            self.store.set_account(body["name"], internal=action == "internal")
+        elif action == "void":
+            match = self.store.match(int(body["id"]))
+            if match and match["status"] == "playing":
+                await self.ladder.void(match, "admin")
+        elif action in ("pause", "resume"):
+            self.ladder.set_switch("PAUSE", action == "pause")
+        elif action in ("approve-all", "approve-each"):
+            self.ladder.set_switch("AUTO_APPROVE", action == "approve-all")
+        elif action == "season-close":
+            self.store.close_season(body["ladder"])
+        elif action == "season-open":
+            days = float(body["days"]) if body.get("days") else None
+            self.store.open_season(self.ladder.environments[body["environment"]], days and time.time() + days * 86400)
+        elif action == "themes":
+            self.ladder.kinds.change(str(body["text"]))
+            self.store.classify_again(self.ladder.kinds.classify)
+        else:
+            raise Refused("没有这个操作", "no such action", "この操作はありません")
+        LOG.info("admin: %s %s", action, " ".join(str(body[k]) for k in ("name", "id", "ladder", "environment") if k in body))
+        return web.json_response(answer)

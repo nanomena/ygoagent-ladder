@@ -1,0 +1,693 @@
+"""HTTP service: the participants' API, matchmaking, the gateway's callbacks and the public pages."""
+
+import asyncio
+import gzip
+import hashlib
+import hmac
+import io
+import json
+import logging
+import os
+from pathlib import Path
+import random
+import re
+import secrets
+import time
+import zipfile
+
+from aiohttp import ClientError, ClientSession, ClientTimeout, web
+from PIL import Image
+
+from . import decks, pairing, rating, replays
+from .admin import Admin
+from .decks import Refused
+from .kinds import Kinds
+from .store import GAMES, Store
+
+LOG = logging.getLogger("ladder")
+WAIT = 25  # seconds a waiting agent's request is held
+ARRIVE = 90  # both agents must be in the room by then
+GRACE = 180  # a dropped agent may come back for this long
+LONGEST = 3 * 3600
+FRESH = 3  # seconds the ladder table is reused, so that many viewers cost one query
+REASONS = {0: "surrender", 1: "lp", 2: "deckout", 3: "timeout"}
+ART = "https://images.ygoprodeck.com/images/cards_cropped/{}.jpg"
+Z95 = 1.96
+PLACED = 30  # games before an agent gets a rank
+PLACED_DECK = 10  # and before it gets one with a deck type
+OTHER = {"a": "b", "b": "a"}
+
+
+def error(status, zh, en, ja):
+    return web.json_response({"error": {"zh": zh, "en": en, "ja": ja}}, status=status)
+
+
+def fail(kind, zh, en, ja):
+    return kind(text=json.dumps({"error": {"zh": zh, "en": en, "ja": ja}}), content_type="application/json")
+
+
+@web.middleware
+async def refusals(request, handler):
+    try:
+        return await handler(request)
+    except Refused as problem:
+        return web.json_response({"error": problem.text}, status=400)
+    except (KeyError, TypeError, json.JSONDecodeError, UnicodeDecodeError):
+        LOG.exception("bad request %s", request.path)
+        return error(400, "请求格式不对", "malformed request", "リクエストの形式が正しくありません")
+
+
+class Ladder:
+    def __init__(self, config):
+        self.config = config
+        self.data = Path(config["data"])
+        self.store = Store(self.data / "ladder.sqlite3")
+        self.cards = decks.load_cards(config["cards"])
+        self.kinds = Kinds(Path(config["kinds"]) / "themes.json", self.data / "themes.json", Path(config["kinds"]) / "series.json", self.cards)
+        self.environments = {}
+        for path in sorted(Path(config["environments"]).glob("*.json")):
+            environment = decks.load_environment(path)
+            self.environments[environment.id] = environment
+        self.engine = Path(config["engine"]).read_text().strip()  # versions of the core, scripts and card database
+        self.card_file = gzip.compress(Path(config["cards"]).read_bytes(), 6, mtime=0)  # for the SDK
+        self.card_tag = f'"{hashlib.sha256(self.card_file).hexdigest()[:32]}"'
+        self.waiting = {}  # slot: (entry, deck, slot, future)
+        self.rng = random.SystemRandom()
+        self.day = {}
+        self.http = None
+        self.art_locks, self.art_tried = {}, set()
+        self.engine_seen = 0
+        self.held_until = 0  # no new rooms before this, after the gateway failed
+        self.tables = {}  # season: (when, answer)
+        self.admin = Admin(self, config["admin_key"])
+        for name in ("replays", "art"):
+            (self.data / name).mkdir(parents=True, exist_ok=True)
+
+    # Switches are files, so that they survive a restart and the update script can pause matchmaking too.
+    # PAUSE: no new matches. AUTO_APPROVE: new accounts need no administrator.
+
+    def switch(self, name):
+        return (self.data / name).exists()
+
+    def set_switch(self, name, on):
+        (self.data / name).touch() if on else (self.data / name).unlink(missing_ok=True)
+
+    # gateway
+
+    async def gateway(self, method, path, body=None):
+        async with self.http.request(method, self.config["pvp_url"] + path, json=body,
+                                     headers={"X-PVP-Internal-Key": self.config["pvp_key"]}) as response:
+            if response.status == 404:
+                return None
+            if response.status >= 300:
+                raise ClientError(f"gateway answered {response.status}: {(await response.text())[:200]}")
+            return await response.json()
+
+    async def close_session(self, match):
+        if match["session"]:
+            try:
+                await self.gateway("POST", f"/api/sessions/{match['session']}/close")
+            except (ClientError, OSError, asyncio.TimeoutError):
+                LOG.warning("could not close session %s", match["session"])
+
+    # participants
+
+    def account(self, request):
+        kind, _, key = request.headers.get("Authorization", "").partition(" ")
+        account = self.store.account(key.strip()) if kind == "Bearer" else None
+        if not account:
+            raise fail(web.HTTPUnauthorized, "key 无效", "the key is not valid", "キーが無効です")
+        if account["status"] == "pending":
+            raise fail(web.HTTPForbidden, "账号正在等待管理员审批，通过后才能参赛", "the account is waiting for the administrator's approval",
+                       "アカウントは管理者の承認待ちです。承認後に参加できます")
+        if account["status"] != "active":
+            raise fail(web.HTTPForbidden, "账号没有通过审批或已停用", "the account was declined or disabled", "アカウントは承認されなかったか、停止されています")
+        return account
+
+    async def register(self, request):
+        body = await request.json()
+        address = request.headers.get("X-Real-IP", "")  # kept only as a keyed hash, to point out repeated registrations
+        origin = address and hmac.new(self.config["pvp_key"].encode(), address.encode(), hashlib.sha256).hexdigest()[:16]
+        key = self.store.register(body["name"], body["contact"], origin)
+        status = "active" if self.switch("AUTO_APPROVE") else "pending"
+        if status == "active":
+            self.store.set_account(" ".join(body["name"].split()), status=status)
+        LOG.info("a new account (%s): %s", status, body["name"][:24])
+        return web.json_response({"key": key, "status": status})
+
+    async def enter(self, request):
+        account = self.account(request)
+        body = await request.json()
+        name, version = str(body["agent"]).strip(), str(body["version"]).strip()
+        if not 1 <= len(name) <= 19 or not name.isprintable() or not 1 <= len(version) <= 24 or not version.isprintable():
+            raise Refused("agent 名称要 1 到 19 个字，版本号 1 到 24 个字", "an agent name has 1 to 19 characters, a version 1 to 24", "エージェント名は 1～19 文字、バージョンは 1～24 文字です")
+        season = self.store.season(str(body["ladder"]))
+        if not season or season["status"] != "open":
+            raise Refused("这个天梯现在没有进行中的赛季", "this ladder has no open season", "このラダーには開催中のシーズンがありません")
+        environment = self.environments[season["environment"]]
+        if not isinstance(body["decks"], list) or not 1 <= len(body["decks"]) <= 20:
+            raise Refused("请提交 1 到 20 副卡组", "send 1 to 20 decks", "デッキは 1～20 個送ってください")
+        registered, problems = [], []
+        for item in body["decks"]:
+            title = str(item["name"]).strip()[:24] or "deck"
+            deck = decks.parse_ydk(str(item["ydk"]))
+            found = decks.check(deck, environment, self.cards)
+            kind = self.kinds.classify(deck) if not found else ("", {}, 0)
+            icon = item.get("icon") or kind[2]
+            if not found and icon not in deck["main"] + deck["extra"]:
+                found = [("图标要用卡组里的卡", "the icon must be a card of the deck", "アイコンはデッキのカードから選んでください")]
+            problems += [tuple(f"{title}: {text}" for text in problem) for problem in found]
+            registered.append({"digest": decks.digest(deck), "name": title, "icon": icon, "cards": deck,
+                               "kind": kind})
+        if problems:
+            raise self.illegal(problems)
+        entry = self.store.enter(account["id"], season["id"], name, version, registered)
+        return web.json_response({"entry": entry, "season": season["number"], "environment": environment.id,
+                                  "decks": [{"name": d["name"], "digest": d["digest"]} for d in registered]})
+
+    @staticmethod
+    def illegal(problems):
+        return Refused(*("\n".join(texts) for texts in zip(*problems[:20])))
+
+    def assignment(self, match, slot):
+        side = "a" if match["slot_a"] == slot else "b"
+        deck = self.store.one("SELECT digest, name, cards FROM decks WHERE id=?", match["deck_" + side])
+        return {"id": match["id"], "host": self.config["public_host"], "port": self.config["tcp_port"],
+                "code": json.loads(match["codes"])[side], "games": GAMES, "goes_first": side == "a",
+                "played": len(self.store.all("SELECT 1 FROM games WHERE match=?", match["id"])),
+                "deck": {"digest": deck["digest"], "name": deck["name"], **json.loads(deck["cards"])}}
+
+    async def wait(self, request):
+        """Hold the request until this slot has a match. A slot whose match is running gets it again."""
+        account = self.account(request)
+        body = await request.json()
+        slot = f"{account['id']}:{str(body['slot'])[:64]}"
+        entry = self.store.entry(int(body["entry"]))
+        if not entry or entry["account"] != account["id"]:
+            raise Refused("没有这个报名记录", "no such entry", "この参加登録はありません")
+        match = self.store.match_of_slot(slot)
+        deadline = time.monotonic() + WAIT
+        while match and match["id"] == body.get("done"):  # played, but the gateway has not reported it yet
+            if time.monotonic() > deadline:
+                return web.json_response({"match": None, "season": "open"})
+            await asyncio.sleep(0.5)
+            match = self.store.match_of_slot(slot)
+        if match:
+            return web.json_response({"match": self.assignment(match, slot)})
+        if entry["season_status"] != "open":
+            return web.json_response({"match": None, "season": entry["season_status"]})
+        old = self.waiting.pop(slot, None)
+        if old and not old[3].done():
+            old[3].set_result(None)
+        deck = self.store.next_deck(entry["id"], body.get("deck"))
+        environment = self.environments[self.store.season(entry["ladder"])["environment"]]
+        problems = decks.check(json.loads(deck["cards"]), environment, self.cards)  # again, right before the match
+        if problems:
+            raise self.illegal([tuple(f"{deck['name']}: {text}" for text in problem) for problem in problems])
+        future = asyncio.get_running_loop().create_future()
+        self.waiting[slot] = (entry, deck, slot, future)
+        try:
+            match = await asyncio.wait_for(asyncio.shield(future), WAIT)
+        except asyncio.TimeoutError:
+            match = None
+        finally:
+            if slot in self.waiting and self.waiting[slot][3] is future:
+                del self.waiting[slot]
+        return web.json_response({"match": self.assignment(match, slot) if match else None, "season": "open"})
+
+    # matches
+
+    async def pair(self):
+        """Start matches while there are rooms and willing agents."""
+        if self.switch("PAUSE") or time.time() < self.held_until:
+            return
+        if len(self.waiting) < 2 or not await self.engine_ready():
+            return
+        playing = self.store.playing()
+        rooms = self.config["max_rooms"] - len(playing)
+        load = {}
+        for match in playing:
+            for side in "ab":
+                load[match[side]] = load.get(match[side], 0) + 1
+        for ladder in {entry["ladder"] for entry, *_ in self.waiting.values()}:
+            season = self.store.season(ladder)
+            if not season or season["status"] != "open":
+                continue
+            counts = self.store.pair_games(season["id"])
+            while rooms > 0:
+                candidates = []
+                for slot, (entry, deck, _, future) in self.waiting.items():
+                    if entry["season"] == season["id"] and not future.done():
+                        games = self.store.one("SELECT games FROM entries WHERE id=?", entry["id"])["games"]
+                        candidates.append(pairing.Waiting(slot, entry["id"], entry["account"], bool(entry["internal"]),
+                                                          self.store.strength(entry["id"], deck["kind"]), games, load.get(entry["id"], 0)))
+                pair = pairing.choose(candidates, counts, self.rng)
+                if not pair or not await self.start(season, *pair):
+                    break
+                rooms -= 1
+
+    async def engine_up(self):
+        try:
+            _, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", self.config["engine_port"]), 3)
+            writer.close()
+            return True
+        except (OSError, asyncio.TimeoutError):
+            return False
+
+    async def engine_ready(self):
+        """After a restart the engine needs some seconds before it lets players in."""
+        if time.time() - self.engine_seen > 10:
+            if not await self.engine_up():
+                LOG.warning("the engine does not answer; matchmaking waits")
+                self.held_until = time.time() + 5
+                return False
+            self.engine_seen = time.time()
+        return True
+
+    async def start(self, season, *slots):
+        slots = list(slots)
+        self.rng.shuffle(slots)
+        people = [self.waiting.pop(slot) for slot in slots]
+        chosen = [deck for _, deck, *_ in people]
+        seeds = [[secrets.randbits(32) for _ in range(8)] for _ in range(GAMES)]
+        number = self.store.create_match(season["id"], people[0][0]["id"], people[1][0]["id"], chosen[0]["id"], chosen[1]["id"],
+                                         slots[0], slots[1], seeds, self.engine)
+        names = [entry["name"] for entry, *_ in people]
+        body = {"room_id": f"{season['ladder']}-{season['number']}", "match_id": str(number), "engine": "native-pvp",
+                "players": {side: {"name": name} for side, name in zip("ab", names)},
+                "decks": {side: {"name": deck["name"], **json.loads(deck["cards"])} for side, deck in zip("ab", chosen)},
+                "continuous_series": True, "format": "nc", **self.plan(seeds, 1)}
+        try:
+            answer = await self.gateway("POST", "/api/sessions", body)
+            self.store.set_session(number, answer["session"]["id"], answer["native"]["player_codes"])
+        except (ClientError, OSError, asyncio.TimeoutError, KeyError, TypeError):
+            LOG.exception("could not open a room for match %s", number)
+            self.store.void(number, "room")
+            self.held_until = time.time() + 20
+            for *_, future in people:
+                if not future.done():
+                    future.set_result(None)
+            return False
+        match = self.store.match(number)
+        LOG.info("match %s starts: %s vs %s", number, *names)
+        for *_, future in people:
+            if not future.done():
+                future.set_result(match)
+        return True
+
+    @staticmethod
+    def plan(seeds, number):
+        first = "a" if number == 1 else "b"
+        return {"game_number": number, "seat_plan": {first: 0, OTHER[first]: 1}, "required_first_player": first,
+                "seed": seeds[number - 1], "seed_mode": "independent"}
+
+    async def duel_event(self, request):
+        """The gateway reports a finished game; the answer says what comes next. Repeats are harmless."""
+        raw = await request.read()
+        expected = hmac.new(self.config["pvp_key"].encode(), raw, hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(request.headers.get("X-PVP-Signature", ""), expected):
+            raise web.HTTPUnauthorized()
+        event = json.loads(raw)
+        over = {"ok": True, "event_id": event.get("event_id"), "next_game": None, "series_finished": True}
+        match = self.store.match(int(event["match_id"]))
+        if not match or match["session"] not in (None, event["session_id"]) or match["status"] == "void":
+            return web.json_response(over)
+        number = event["game_number"]
+        plan = self.plan(json.loads(match["seeds"]), number)
+        replay = self.read_replay(match, event)
+        if replay is False:
+            LOG.error("match %s game %s: the replay does not hold the registered decks", match["id"], number)
+            self.store.void(match["id"], "deck")
+            return web.json_response(over)
+        reason = REASONS.get(event["reason"], "effect" if event["reason"] >= 16 else "other")
+        if self.store.record_game(match["id"], number, plan["required_first_player"], event["winner"], reason, event.get("turns")):
+            LOG.info("match %s game %s: %s wins (%s)", match["id"], number, event["winner"], reason)
+        if replay:
+            self.keep_replay(match["id"], number, replay)
+        if number < GAMES and self.store.match(match["id"])["status"] == "playing":
+            return web.json_response({**over, "next_game": self.plan(json.loads(match["seeds"]), number + 1),
+                                      "series_finished": False})
+        return web.json_response(over)
+
+    def read_replay(self, match, event):
+        """The replay's bytes; None if there is none yet; False if it holds other decks."""
+        info = event.get("replay")
+        if not isinstance(info, dict) or not info.get("path"):
+            return None
+        path = Path(info["path"]).resolve()
+        if not path.is_relative_to(Path(self.config["pvp_replays"]).resolve()):
+            LOG.error("replay path outside the gateway's directory: %s", path)
+            return None
+        try:
+            payload = path.read_bytes()
+            recorded = replays.decks(payload)
+        except (OSError, ValueError) as problem:
+            LOG.error("match %s game %s: unreadable replay (%s)", match["id"], event["game_number"], problem)
+            return None
+        if hashlib.sha256(payload).hexdigest() != info.get("sha256"):
+            LOG.error("match %s: replay checksum differs", match["id"])
+            return None
+        first = "a" if event["game_number"] == 1 else "b"
+        for side, (main, extra) in zip((first, OTHER[first]), recorded):
+            registered = json.loads(self.store.one("SELECT cards FROM decks WHERE id=?", match["deck_" + side])["cards"])
+            if sorted(main) != sorted(registered["main"]) or sorted(extra) != sorted(registered["extra"]):
+                return False
+        return payload
+
+    def replay_path(self, match, number):
+        return self.data / "replays" / f"{match // 1000:04d}" / f"{match}-{number}.yrp"
+
+    def keep_replay(self, match, number, payload):
+        path = self.replay_path(match, number)
+        if path.exists():
+            return
+        path.parent.mkdir(exist_ok=True)
+        temporary = path.with_suffix(".part")
+        with open(temporary, "wb") as out:
+            out.write(payload)
+            out.flush()
+            os.fsync(out.fileno())
+        temporary.rename(path)
+        self.store.set_replay(match, number, hashlib.sha256(payload).hexdigest(), len(payload))
+
+    async def forfeit(self, match, loser):
+        for number in range(1, GAMES + 1):
+            self.store.record_game(match["id"], number, self.plan([None] * GAMES, number)["required_first_player"],
+                                   OTHER[loser], "disconnect")
+        LOG.info("match %s: %s forfeits", match["id"], loser)
+        await self.close_session(match)
+
+    async def void(self, match, reason):
+        LOG.warning("match %s is void: %s", match["id"], reason)
+        self.store.void(match["id"], reason)
+        await self.close_session(match)
+
+    async def watch(self):
+        """Faults void a match, and so do two no-shows; an agent that alone fails to come or to come back loses."""
+        now = time.time()
+        for match in self.store.playing():
+            age = now - match["created"]
+            if not match["session"]:
+                if age > 60:
+                    self.store.void(match["id"], "room")
+                continue
+            session = await self.gateway("GET", f"/api/sessions/{match['session']}")
+            if session is None or session["status"] in ("error", "closed"):
+                await self.void(match, "fault")
+                continue
+            connections = session["connections"]
+            started = session.get("game_started") or session.get("results") or session["status"] == "dueling"
+            if not started:
+                if age > ARRIVE:
+                    here = [side for side in "ab" if connections[side]["connected"]]
+                    if len(here) == 1:
+                        await self.forfeit(match, OTHER[here[0]])
+                    else:
+                        await self.void(match, "absent" if not here else "fault")
+                continue
+            gone = [side for side in "ab" if not connections[side]["connected"]
+                    and now - (connections[side].get("disconnected_at") or now) > GRACE]
+            if len(gone) == 2:
+                await self.void(match, "fault")
+            elif gone and connections[OTHER[gone[0]]]["connected"]:
+                await self.forfeit(match, gone[0])
+            elif age > LONGEST:
+                await self.void(match, "too long")
+
+    async def accounts(self):
+        dropped = self.store.drop_stale_requests()
+        if dropped:
+            LOG.info("%d registrations expired without approval", dropped)
+
+    async def seasons(self):
+        for ladder in {environment.ladder for environment in self.environments.values()}:
+            season = self.store.season(ladder)
+            if not season or season["status"] == "closed":
+                continue
+            if season["status"] == "open" and season["ends"] and time.time() >= season["ends"]:
+                self.store.close_season(ladder)
+                continue
+            if season["status"] == "closing":
+                self.store.settle_season(season["id"])
+                continue
+            today = rating.day(time.time())
+            if self.day.get(season["id"]) != today:
+                self.store.refit(season["id"])
+                self.day[season["id"]] = today
+
+    async def loop(self, step, seconds):
+        while True:
+            try:
+                await step()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                LOG.exception("%s failed", step.__name__)
+            await asyncio.sleep(seconds)
+
+    # public pages
+
+    def agent_view(self, row):
+        return {"id": row["id"], "name": row["name"], "version": row["version"], "elo": round(row["elo"], 1),
+                "error": round(Z95 * row["error"], 1), "games": row["games"]}
+
+    def match_view(self, row, people, icons):
+        def side(which):
+            deck = icons[row["deck_" + which]]
+            return {"agent": people[row[which]], "deck": deck, "before": round(row["before_" + which], 1),
+                    "after": round(row["after_" + which], 1)}
+        return {"id": row["id"], "time": row["finished"], "a": side("a"), "b": side("b"), "games": [
+            {"number": g["number"], "first": g["first"], "winner": g["winner"], "reason": g["reason"], "turns": g["turns"],
+             "replay": bool(g["replay_sha256"])} for g in row["games"]]}
+
+    def lookups(self, season):
+        rows = self.store.all("SELECT e.id, e.elo, e.error, e.games, g.name, g.version FROM entries e JOIN agents g ON g.id=e.agent "
+                              "WHERE e.season=? ORDER BY e.elo DESC", season)
+        people = {row["id"]: {"id": row["id"], "name": row["name"], "version": row["version"]} for row in rows}
+        icons = {row["id"]: {"kind": row["kind"], "name": json.loads(row["name"]), "title": row["title"], "icon": row["icon"]}
+                 for row in self.store.all("SELECT d.id, d.name AS title, d.icon, d.kind, k.name FROM decks d JOIN entries e ON e.id=d.entry "
+                                           "JOIN kinds k ON k.id=d.kind WHERE e.season=?", season)}
+        return rows, people, icons
+
+    def deck_types(self, season):
+        """The deck types played in a season, with their ratings."""
+        return {row["id"]: {"kind": row["id"], "name": json.loads(row["name"]), "icon": row["icon"], "elo": round(row["elo"], 1),
+                            "error": round(Z95 * row["error"], 1)} for row in self.store.all(
+            "SELECT k.*, r.elo, r.error FROM kind_ratings r JOIN kinds k ON k.id=r.kind WHERE r.season=? ORDER BY r.elo DESC", season)}
+
+    def season_or_404(self, request):
+        season = self.store.season(request.match_info["ladder"])
+        if not season:
+            raise fail(web.HTTPNotFound, "没有这个天梯", "no such ladder", "このラダーはありません")
+        return season
+
+    async def ladders(self, _request):
+        out = []
+        for ladder in sorted({e.ladder for e in self.environments.values()}):
+            season = self.store.season(ladder)
+            if season:
+                environment = self.environments[season["environment"]]
+                out.append({"id": ladder, "list": environment.effective,
+                            "season": season["number"], "status": season["status"]})
+        return web.json_response({"ladders": out, "approval": not self.switch("AUTO_APPROVE"), "host": self.config["public_host"], "port": self.config["tcp_port"]})
+
+    async def table(self, request):
+        season = self.season_or_404(request)
+        when, body = self.tables.get(season["id"], (0, None))
+        if time.monotonic() - when > FRESH or body is None:
+            body = json.dumps(self.build_table(season))
+            self.tables[season["id"]] = time.monotonic(), body
+        return web.json_response(text=body)
+
+    def build_table(self, season):
+        environment = self.environments[season["environment"]]
+        rows, people, icons = self.lookups(season["id"])
+        kinds = self.deck_types(season["id"])
+        results = self.store.results(season["id"])
+        total, latest = self.store.matches(season["id"], limit=1)
+        waiting = {entry["id"] for entry, *_ in self.waiting.values()}
+        playing = [m for m in self.store.playing() if m["season"] == season["id"]]
+        busy = {m[side] for m in playing for side in "ab"}
+        agents = []
+        for row in rows:
+            if not row["games"] and row["id"] not in waiting | busy:
+                continue
+            form = self.store.all(
+                "SELECT CASE WHEN g.winner='draw' THEN 'd' WHEN (g.winner='a')=(m.a=?) THEN 'w' ELSE 'l' END AS r FROM matches m "
+                "JOIN games g ON g.match=m.id WHERE m.status='done' AND (m.a=? OR m.b=?) ORDER BY m.id DESC, g.number DESC LIMIT 10",
+                row["id"], row["id"], row["id"])
+            used = self.store.all(
+                "SELECT MAX(d.id) AS id, COUNT(m.id) AS n FROM decks d LEFT JOIN matches m ON m.status='done' AND d.id IN (m.deck_a, m.deck_b) "
+                "WHERE d.entry=? GROUP BY d.kind ORDER BY n DESC, 1 DESC LIMIT 5", row["id"])
+            agents.append({**self.agent_view(row), **results.get(row["id"], {"first": [0, 0, 0], "second": [0, 0, 0]}),
+                           "placed": row["games"] >= PLACED, "online": row["id"] in waiting | busy,
+                           "form": [r["r"] for r in reversed(form)], "decks": [icons[d["id"]] for d in used]})
+        return {
+            "list": environment.effective, "season": season["number"], "status": season["status"],
+            "ends": season["ends"], "engine": self.engine, "matches": total, "playing": len(playing), "first_edge": round(season["first_edge"], 1),
+            "decay": season["decay"], "agents": agents,
+            "latest": self.match_view(latest[0], people, icons) if latest else None,
+            "decks": [[kind["kind"], kind["name"]] for kind in kinds.values()]}
+
+    async def deck_table(self, request):
+        """The second ranking: agents with a deck type. Also the types themselves, by strength."""
+        season = self.season_or_404(request)
+        _, people, _ = self.lookups(season["id"])
+        kinds = self.deck_types(season["id"])
+        for kind in kinds.values():
+            kind |= {"first": [0, 0, 0], "second": [0, 0, 0], "agents": 0}
+        ranks = {}
+        for row in self.store.all("SELECT r.* FROM entry_ratings r JOIN entries e ON e.id=r.entry WHERE e.season=? ORDER BY r.elo DESC", season["id"]):
+            kinds[row["kind"]]["agents"] += 1
+            ranks[row["entry"], row["kind"]] = {"agent": people[row["entry"]], "kind": row["kind"], "elo": round(row["elo"], 1),
+                                                "error": round(Z95 * row["error"], 1), "first": [0, 0, 0], "second": [0, 0, 0]}
+        for row in self.store.kind_results(season["id"]):
+            for total in (kinds[row["kind"]], ranks[row["entry"], row["kind"]]):
+                for i, key in enumerate(("wins", "draws", "n")):
+                    total["first" if row["first"] else "second"][i] += row[key]
+        for row in ranks.values():
+            row["placed"] = row["first"][2] + row["second"][2] >= PLACED_DECK
+        return web.json_response({"decks": list(kinds.values()), "ranks": list(ranks.values())})
+
+    async def match_list(self, request):
+        season = self.season_or_404(request)
+        number = lambda key: int(request.query[key]) if request.query.get(key, "").isdigit() else None
+        total, rows = self.store.matches(season["id"], number("agent"), number("deck"), number("before"),
+                                         min(number("limit") or 20, 100))
+        _, people, icons = self.lookups(season["id"])
+        return web.json_response({"total": total, "matches": [self.match_view(row, people, icons) for row in rows]})
+
+    async def agent(self, request):
+        season = self.season_or_404(request)
+        rows, people, icons = self.lookups(season["id"])
+        number = int(request.match_info["entry"])
+        row = next((r for r in rows if r["id"] == number), None)
+        if not row:
+            return error(404, "没有这个 agent", "no such agent", "このエージェントはありません")
+        own, opponents = self.store.breakdown(number)
+        _, recent = self.store.matches(season["id"], number, limit=10)
+        history = self.store.history(number)
+        step = max(1, len(history) // 400)
+        points = [[GAMES * (i + 1), round(h["elo"], 1), round(Z95 * h["error"], 1)] for i, h in enumerate(history)
+                  if i % step == 0 or i == len(history) - 1]
+        kinds = self.deck_types(season["id"])
+        strengths = {row["kind"]: {"elo": round(row["elo"], 1), "error": round(Z95 * row["error"], 1)}
+                     for row in self.store.all("SELECT * FROM entry_ratings WHERE entry=?", number)}
+        played = lambda item: -(item[1]["first"][2] + item[1]["second"][2])
+        ranked = [r["id"] for r in rows if r["games"] >= PLACED]
+        return web.json_response({
+            **self.agent_view(row), "rank": ranked.index(number) + 1 if number in ranked else None, "history": points,
+            "decks": [{"deck": kinds[k], **strengths[k], **v} for k, v in sorted(own.items(), key=played)],
+            "opponents": [{"agent": people[k], **v} for k, v in sorted(opponents.items(), key=played)],
+            "recent": [self.match_view(r, people, icons) for r in recent]})
+
+    async def replay(self, request):
+        match, number = int(request.match_info["match"]), int(request.match_info["number"])
+        game = self.store.one("SELECT g.replay_sha256 FROM games g JOIN matches m ON m.id=g.match "
+                              "WHERE g.match=? AND g.number=? AND m.status='done'", match, number)
+        path = self.replay_path(match, number)
+        if not game or not game["replay_sha256"] or not path.is_file():
+            return error(404, "这一局没有录像", "this game has no replay", "このデュエルのリプレイはありません")
+        return web.FileResponse(path, headers={
+            "Content-Type": "application/octet-stream", "X-SHA256": game["replay_sha256"],
+            "Content-Disposition": f'attachment; filename="{match}-{number}.yrp"'})
+
+    async def replay_archive(self, request):
+        season = self.season_or_404(request)
+        number = lambda key: int(request.query[key]) if request.query.get(key, "").isdigit() else None
+        _, rows = self.store.matches(season["id"], number("agent"), number("deck"), limit=500)
+        paths = [self.replay_path(row["id"], g["number"]) for row in rows for g in row["games"] if g["replay_sha256"]]
+
+        def build():
+            out = io.BytesIO()
+            with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED) as archive:
+                for path in paths:
+                    if path.is_file():
+                        archive.write(path, path.name)
+            return out.getvalue()
+
+        return web.Response(body=await asyncio.to_thread(build), content_type="application/zip", headers={
+            "Content-Disposition": f'attachment; filename="{season["ladder"]}-season{season["number"]}-replays.zip"'})
+
+    async def art(self, request):
+        """A deck's icon: one download per card, then served from this machine."""
+        code = int(request.match_info["code"])
+        if not self.store.one("SELECT icon FROM decks WHERE icon=? UNION SELECT icon FROM kinds WHERE icon=?", code, code):
+            return error(404, "没有这张卡图", "no such picture", "この画像はありません")
+        path = await self.picture(code)
+        if not path:
+            return error(404, "没有这张卡图", "no such picture", "この画像はありません")
+        return web.FileResponse(path, headers={"Cache-Control": "public, max-age=604800"})
+
+    async def picture(self, code):
+        path = self.data / "art" / f"{code}.jpg"
+        async with self.art_locks.setdefault(code, asyncio.Lock()):
+            if path.is_file():
+                return path
+            for candidate in dict.fromkeys((code, self.cards[code].base)):
+                try:
+                    async with self.http.get(ART.format(candidate)) as response:
+                        payload = await response.read() if response.status == 200 else b""
+                except (ClientError, OSError, asyncio.TimeoutError):
+                    payload = b""
+                try:
+                    with Image.open(io.BytesIO(payload), formats=["JPEG"]) as picture:
+                        picture.thumbnail((264, 264))
+                        picture.convert("RGB").save(path, "JPEG", quality=82)
+                    return path
+                except (OSError, Image.DecompressionBombError):
+                    path.unlink(missing_ok=True)
+        return None
+
+    async def pictures(self):
+        """Fetch new icons before anybody looks at them; try each once, later attempts come with the page."""
+        for row in self.store.all("SELECT icon FROM decks UNION SELECT icon FROM kinds"):
+            if row["icon"] not in self.art_tried:
+                self.art_tried.add(row["icon"])
+                await self.picture(row["icon"])
+
+    async def page(self, _request):
+        return web.FileResponse(Path(self.config["web"]) / "index.html", headers={"Cache-Control": "no-cache"})
+
+    async def files(self, request):
+        if request.match_info["name"] == "cards.cdb.gz":
+            if request.headers.get("If-None-Match") == self.card_tag:
+                return web.Response(status=304, headers={"ETag": self.card_tag})
+            return web.Response(body=self.card_file, content_type="application/gzip", headers={"ETag": self.card_tag})
+        path = self.config["sdk"] if request.match_info["name"] == "sdk.zip" else None
+        if not path or not Path(path).is_file():
+            return error(404, "没有这个文件", "no such file", "このファイルはありません")
+        return web.FileResponse(path, headers={"Content-Disposition": f'attachment; filename="{request.match_info["name"]}"'})
+
+    async def background(self, app):
+        self.http = ClientSession(timeout=ClientTimeout(total=30))
+        tasks = [asyncio.create_task(self.loop(step, seconds)) for step, seconds in
+                 ((self.pair, 1), (self.watch, 5), (self.seasons, 10), (self.pictures, 10), (self.accounts, 60))]
+        yield
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await self.http.close()
+
+    def app(self):
+        app = web.Application(client_max_size=256 * 1024, middlewares=[refusals])
+        app.cleanup_ctx.append(self.background)
+        app.add_routes([
+            web.get("/", self.page),
+            web.get("/files/{name}", self.files),
+            web.static("/static", Path(self.config["web"]) / "static"),
+            web.post("/api/register", self.register),
+            web.post("/api/enter", self.enter),
+            web.post("/api/wait", self.wait),
+            web.post("/api/internal/duel-events", self.duel_event),
+            web.get("/api/ladders", self.ladders),
+            web.get("/api/ladders/{ladder}", self.table),
+            web.get("/api/ladders/{ladder}/matches", self.match_list),
+            web.get("/api/ladders/{ladder}/decks", self.deck_table),
+            web.get("/api/ladders/{ladder}/replays.zip", self.replay_archive),
+            web.get(r"/api/ladders/{ladder}/agents/{entry:\d+}", self.agent),
+            web.get(r"/api/replays/{match:\d+}-{number:\d}.yrp", self.replay),
+            web.get(r"/art/{code:\d+}.jpg", self.art),
+            *self.admin.routes(),
+        ])
+        return app

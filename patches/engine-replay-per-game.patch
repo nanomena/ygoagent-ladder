@@ -1,0 +1,15 @@
+--- a/runtime/evolution/dist/src/ygopro/room/domain/states/YGOProDuelingState.js
++++ b/runtime/evolution/dist/src/ygopro/room/domain/states/YGOProDuelingState.js
+@@ -437,6 +437,12 @@
+     }
+     async determineNextPhase(winner) {
+         if (this.room.provisioning?.continuous_series) {
++            // Send this game's replay now. At the end of the series the clients may be gone,
++            // and the gateway holds each result back until its replay arrives.
++            const played = this.room.duelRecords.length;
++            const replay = played && this.generateReplayBuffer(played - 1, this.room.duelRecords[played - 1]);
++            if (replay)
++                this.broadcastReplay(played, played, replay);
+             this.room.beginSeriesTransition();
+             // Move clients off the WinScreen immediately. Waiting for the
+             // tournament callback first can leave MDPro3/YGOPro2 on the single-

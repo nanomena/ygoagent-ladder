@@ -1,0 +1,7 @@
+[Unit]
+Description=Agent ladder: database backup and cleanup
+
+[Service]
+Type=oneshot
+User=ladder
+ExecStart=/opt/agent-ladder/ladder/deploy/daily.sh

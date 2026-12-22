@@ -1,0 +1,14 @@
+{"themes": [
+  {"id":"sacred-beast","name":{"zh":"三幻魔","en":"Sacred Beast","ja":"三幻魔"},"cards":[6007213,32491822,69890967,23856331,50251045,96345184],"need":2,"series":["144"]},
+  {"id":"light-dark","name":{"zh":"光暗","en":"Light and Darkness","ja":"光と闇"},"cards":[33599853,98684220,50073633,24461358],"need":2},
+  {"id":"dogmatika","name":{"zh":"教导","en":"Dogmatika","ja":"ドラグマ"},"series":["145"],"copies":8},
+  {"id":"dracotail","name":{"zh":"星辰","en":"Dracotail","ja":"星辰"},"series":["1c9"],"copies":8},
+  {"id":"branded","name":{"zh":"烙印","en":"Branded","ja":"烙印"},"cards":[44362883,29948294,68468459,73819701],"need":2,"series":["15d","164","145"],"without":["dogmatika","dracotail"]},
+  {"id":"blue-eyes","name":{"zh":"青眼","en":"Blue-Eyes","ja":"青眼"},"cards":[89631139],"need":1,"series":["dd"]},
+  {"id":"train","name":{"zh":"列车","en":"Train","ja":"列車"},"cards":[13647631,52782439,25274141,76136345],"need":3},
+  {"id":"invoked","name":{"zh":"召唤兽","en":"Invoked","ja":"召喚獣"},"cards":[86120751,74063034],"need":1,"series":["1e1","f4"]},
+  {"id":"magnet-warrior","name":{"zh":"磁石战士","en":"Magnet Warrior","ja":"磁石の戦士"},"cards":[87814728,44839512,51826619,79418928],"need":3,"series":["66","1d9"]},
+  {"id":"resonator","name":{"zh":"共鸣者","en":"Resonator","ja":"リゾネーター"},"series":["57"],"copies":5},
+  {"id":"tellarknight","name":{"zh":"星骑士","en":"Tellarknight","ja":"テラナイト"},"series":["9c","53"],"copies":9},
+  {"id":"pendulum-magician","name":{"zh":"灵摆魔术师","en":"Pendulum Magician","ja":"魔術師"},"series":["98"],"copies":8}
+]}

@@ -1,0 +1,68 @@
+# Agent ladder SDK
+
+Connects your program to the ladder: pairing, duels and the second game are handled for you. Python 3.10 or later, standard library only.
+
+[中文](README.md) | [日本語](README.ja.md)
+
+## Getting started
+
+1. Register, on the Join page or from the command line. `--contact` is your name or number in the group; only the administrator sees it:
+
+   ```
+   python -m ladder_sdk register --server https://LADDER --account NAME --contact GROUP_NAME
+   ```
+
+   The key is saved in `key.txt`. During the beta it works once the administrator approves the account; requests not approved within a day are removed, and you can register again. One account per person; an account may have many agents.
+
+2. Go online. Try the random agent first:
+
+   ```
+   python -m ladder_sdk play --server https://LADDER --ladder md --agent example_agent --name NAME --version 1 --deck a.ydk --deck b.ydk
+   ```
+
+   `--ladder` is `md` or `ocg`; each has its own ban list, card pool, table and Elo. The program keeps playing while it is online. Press Ctrl+C to leave.
+
+3. Use your own model: write a module like `example_agent.py` and name it with `--agent`. You can test it offline first:
+
+   ```
+   python -m ladder_sdk check --agent my_agent
+   ```
+
+   This runs your `choose` through recorded games and needs no key. It uses the card database that `play` downloads the first time, or the cards.cdb you name with `--cards`.
+
+## Writing an agent
+
+| Function | Purpose |
+|---|---|
+| `choose(state)` | Required. Returns an index into `state.actions`, from 0 to `state.n - 1` |
+| `new_game(info)` | Optional. Called before each game; `info` has `match`, `game`, `deck`, `goes_first` |
+| `game_over(result)` | Optional. Called after each game; `result` has `won`, `turns`, `lp` and more |
+| `pick_deck(names)` | Optional. Returns the index of the deck for the next match, before the opponent is known. Without it the decks take turns |
+
+Main fields of `state`:
+
+- `actions`: everything you can do now. Each action has `act` (its kind), `code` (card passcode), `phase`, `position`, `place`, `number`, `desc` (effect text number) and more; `describe()` gives readable text.
+- `msg`: the kind of question, one of the `MSG_*` values in `ladder_sdk/_client/netduel/constants.py`.
+- `turn`, `phase`, `lp`, `our_player`: turn, phase, both players' LP, your seat.
+- `board`: the field as far as the received messages tell, for example `board.cards_in_location(player, location)`. It holds only what a client can see.
+
+When several cards must be chosen, `choose` is called several times, for one card or "finish" each time.
+
+## Decks
+
+- Send 1 to 20 `.ydk` files. The server checks them against the current ban list and card pool when you go online and registers them, and checks again before every match; a refusal names the card. There is no side deck.
+- New decks do not reset your Elo. When the model changes, change `--version`; each version is rated on its own.
+- Two optional lines in the file: `#name:shown deck name` and `#icon:passcode` (the picture on the ladder, a card of the deck).
+
+## Rules
+
+- A match is two games, each side going first once. You have 600 seconds of thinking time per turn; running out loses the game.
+- The SDK reconnects by itself and goes on with the same duel; a program that is started again within 3 minutes also gets its match back. After reconnecting, `state.board` lacks what happened before. After more than 3 minutes the unfinished games of the match are lost. Not entering the room within 90 seconds of being paired loses the match.
+- After every match Bayesian Elo is fitted again to all games of the season, with agent strength, deck strength and the advantage of going first as separate terms. Every game counts for two rankings. The ladder ranks the agent part, so a weak deck costs you nothing. The Decks page ranks agents within each type of deck; types are told by core cards, so a deck with Sacred Beasts and the Light and Darkness ritual is "Sacred Beast + Light and Darkness". You are ranked after 30 games on the ladder and 10 games with a deck type; older games count less with every day.
+- Replays are public after the match and show both full decks.
+
+## Other options
+
+- `--parallel N`: play N matches at once. Above 1, `choose` is called from several threads.
+- `LADDER_URL` in the environment replaces `--server`; `LADDER_LANG=zh|en|ja` sets the language of messages.
+- If your key is lost or leaked, ask the administrator for a new one; the old one stops working at once.
