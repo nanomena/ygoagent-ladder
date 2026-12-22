@@ -51,14 +51,22 @@ def fit(combinations, totals):
     pairs = sorted(totals)
     first, second = np.array(pairs, dtype=int).reshape(-1, 2).T
     score, weight = np.array([totals[p] for p in pairs], dtype=float).reshape(-1, 2).T
-    design = member[first] - member[second]
-    design[:, -1] = 1
     prior = 1 / np.repeat([PRIOR, KIND, SUIT, PRIOR], [agents, kinds, count, 1]) ** 2
+    each_first, each_second = (lambda values: np.bincount(first, values, count)), (lambda values: np.bincount(second, values, count))
     x = np.zeros(size)
     for _ in range(200):
-        p = 1 / (1 + np.exp(-(design @ x) / SCALE))
-        gradient = design.T @ (score - weight * p) / SCALE - prior * x
-        hessian = design.T @ (design * (weight * p * (1 - p) / SCALE ** 2)[:, None]) + np.diag(prior)
+        strength = member @ x
+        p = 1 / (1 + np.exp(-(strength[first] - strength[second] + x[-1]) / SCALE))
+        missed, bend = (score - weight * p) / SCALE, weight * p * (1 - p) / SCALE ** 2
+        gradient = member.T @ (each_first(missed) - each_second(missed)) - prior * x
+        gradient[-1] += missed.sum()
+        # summed per combination before the parameters come in, which keeps this small however many pairings there are
+        curve = np.bincount(first * count + second, bend, count * count).reshape(count, count)
+        hessian = member.T @ (np.diag(each_first(bend) + each_second(bend)) - curve - curve.T) @ member + np.diag(prior)
+        edge = member.T @ (each_first(bend) - each_second(bend))
+        hessian[-1] += edge
+        hessian[:, -1] += edge
+        hessian[-1, -1] += bend.sum()
         step = np.linalg.solve(hessian, gradient)
         largest = float(np.abs(step).max())
         x += step * min(1.0, 200 / largest) if largest else 0.0

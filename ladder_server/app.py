@@ -31,7 +31,8 @@ SETTLE = 15  # and the duel must start this much later: the engine starts it whe
 GRACE = 180  # a dropped agent may come back for this long
 REST = 60  # after the gateway refused a room, its two agents are not paired for this long
 LONGEST = 3 * 3600
-FRESH = 3  # seconds the ladder table is reused, so that many viewers cost one query
+FRESH = 3  # seconds a ranking is reused, so that many viewers cost one query
+BATCH = 200  # matches packed at a time, when all replays are downloaded
 REASONS = {0: "surrender", 1: "lp", 2: "deckout", 3: "timeout"}
 ART = "https://images.ygoprodeck.com/images/cards_cropped/{}.jpg"
 Z95 = 1.96
@@ -79,6 +80,27 @@ def seat_names(names):
     return first, second
 
 
+class Outgoing(io.RawIOBase):
+    """A file that is sent while it is written: taking what is there leaves only what comes after it."""
+
+    def __init__(self):
+        self.sent, self.held = 0, io.BytesIO()
+
+    def tell(self):
+        return self.sent + self.held.tell()
+
+    def seek(self, offset):
+        return self.sent + self.held.seek(offset - self.sent)
+
+    def write(self, data):
+        return self.held.write(data)
+
+    def take(self):
+        data, self.held = self.held.getvalue(), io.BytesIO()
+        self.sent += len(data)
+        return data
+
+
 class Ladder:
     def __init__(self, config):
         self.config = config
@@ -109,7 +131,7 @@ class Ladder:
         self.engine_seen = 0
         self.held_until = 0  # no new rooms before this, after the gateway failed
         self.resting = {}  # slot: when it may be paired again
-        self.tables = {}  # season: (when, answer)
+        self.tables = {}  # (season, ranking): (when, answer)
         self.admin = Admin(self, config["admin_key"])
         for name in ("replays", "art"):
             (self.data / name).mkdir(parents=True, exist_ok=True)
@@ -470,7 +492,7 @@ class Ladder:
                 await self.void(match, "fault")
             elif gone and connections[OTHER[gone[0]]]["connected"]:
                 await self.forfeit(match, gone[0])
-            elif age > LONGEST:
+            elif now - match["created"] > LONGEST and age > GRACE:  # a result from before a restart comes in first
                 await self.void(match, "too long")
 
     async def accounts(self):
@@ -510,23 +532,28 @@ class Ladder:
         return {"id": row["id"], "name": row["name"], "version": row["version"], "player": row["player"], "elo": round(row["elo"], 1),
                 "error": round(Z95 * row["error"], 1), "games": row["games"]}
 
-    def match_view(self, row, people, icons):
-        def side(which):
-            deck = icons[row["deck_" + which]]
-            return {"agent": people[row[which]], "deck": deck, "before": round(row["before_" + which], 1),
-                    "after": round(row["after_" + which], 1)}
-        return {"id": row["id"], "time": row["finished"], "a": side("a"), "b": side("b"), "games": [
+    def match_views(self, rows):
+        """Finished matches as the pages show them. Only what these matches need is read."""
+        people = self.people({row[side] for row in rows for side in "ab"})
+        icons = self.icons({row["deck_" + side] for row in rows for side in "ab"})
+        side = lambda row, which: {"agent": people[row[which]], "deck": icons[row["deck_" + which]],
+                                   "before": round(row["before_" + which], 1), "after": round(row["after_" + which], 1)}
+        return [{"id": row["id"], "time": row["finished"], "a": side(row, "a"), "b": side(row, "b"), "games": [
             {"number": g["number"], "first": g["first"], "winner": g["winner"], "reason": g["reason"], "turns": g["turns"],
-             "replay": bool(g["replay_sha256"])} for g in row["games"]]}
+             "replay": bool(g["replay_sha256"])} for g in row["games"]]} for row in rows]
 
-    def lookups(self, season):
-        rows = self.store.all("SELECT e.id, e.elo, e.error, e.games, g.name, g.version, c.name AS player FROM entries e "
-                              "JOIN agents g ON g.id=e.agent JOIN accounts c ON c.id=g.account WHERE e.season=? ORDER BY e.elo DESC", season)
-        people = {row["id"]: {key: row[key] for key in ("id", "name", "version", "player")} for row in rows}
-        icons = {row["id"]: {"kind": row["kind"], "name": json.loads(row["name"]), "title": row["title"], "icon": row["icon"]}
-                 for row in self.store.all("SELECT d.id, d.name AS title, d.icon, d.kind, k.name FROM decks d JOIN entries e ON e.id=d.entry "
-                                           "JOIN kinds k ON k.id=d.kind WHERE e.season=?", season)}
-        return rows, people, icons
+    def entries(self, where, *values):
+        return self.store.all("SELECT e.id, e.elo, e.error, e.games, g.name, g.version, c.name AS player FROM entries e "
+                              f"JOIN agents g ON g.id=e.agent JOIN accounts c ON c.id=g.account WHERE {where}", *values)
+
+    def people(self, ids):
+        return {row["id"]: {key: row[key] for key in ("id", "name", "version", "player")}
+                for row in self.entries("e.id IN (SELECT value FROM json_each(?))", json.dumps(list(ids)))}
+
+    def icons(self, ids):
+        return {row["id"]: {"kind": row["kind"], "name": json.loads(row["name"]), "title": row["title"], "icon": row["icon"]}
+                for row in self.store.all("SELECT d.id, d.name AS title, d.icon, d.kind, k.name FROM decks d JOIN kinds k ON k.id=d.kind "
+                                          "WHERE d.id IN (SELECT value FROM json_each(?))", json.dumps(list(ids)))}
 
     def deck_types(self, season):
         """The deck types played in a season, with their ratings."""
@@ -551,79 +578,83 @@ class Ladder:
         return web.json_response({"ladders": out, "approval": not self.switch("AUTO_APPROVE"), "test": self.config.get("test", False), "host": self.config["public_host"], "port": self.config["tcp_port"]})
 
     async def table(self, request):
+        return self.ranking(request, self.build_table)
+
+    async def deck_table(self, request):
+        return self.ranking(request, self.build_deck_table)
+
+    def ranking(self, request, build):
         season = self.season_or_404(request)
-        when, body = self.tables.get(season["id"], (0, None))
+        key = season["id"], build.__name__
+        when, body = self.tables.get(key, (0, None))
         if time.monotonic() - when > FRESH or body is None:
-            body = json.dumps(self.build_table(season))
-            self.tables[season["id"]] = time.monotonic(), body
+            body = json.dumps(build(season))
+            self.tables[key] = time.monotonic(), body
         return web.json_response(text=body)
 
     def build_table(self, season):
         environment = self.environments[season["environment"]]
-        rows, people, icons = self.lookups(season["id"])
         kinds = self.deck_types(season["id"])
-        results = self.store.results(season["id"])
+        results = {}  # entry: {deck type: results}
+        for (entry, kind), result in self.store.results(season["id"]).items():
+            results.setdefault(entry, {})[kind] = result
         total, latest = self.store.matches(season["id"], limit=1)
         waiting = {entry["id"] for entry, *_ in self.waiting.values()}
         playing = [m for m in self.store.playing() if m["season"] == season["id"]]
         busy = {m[side] for m in playing for side in "ab"}
         agents = []
-        for row in rows:
+        for row in self.entries("e.season=? ORDER BY e.elo DESC", season["id"]):
             if not row["games"] and row["id"] not in waiting | busy:
                 continue
-            form = self.store.all(
-                "SELECT CASE WHEN g.winner='draw' THEN 'd' WHEN (g.winner='a')=(m.a=?) THEN 'w' ELSE 'l' END AS r FROM matches m "
-                "JOIN games g ON g.match=m.id WHERE m.status='done' AND (m.a=? OR m.b=?) ORDER BY m.id DESC, g.number DESC LIMIT 10",
-                row["id"], row["id"], row["id"])
-            used = self.store.all(
-                "SELECT MAX(d.id) AS id, COUNT(m.id) AS n FROM decks d LEFT JOIN matches m ON m.status='done' AND d.id IN (m.deck_a, m.deck_b) "
-                "WHERE d.entry=? GROUP BY d.kind ORDER BY n DESC, 1 DESC LIMIT 5", row["id"])
-            agents.append({**self.agent_view(row), **results.get(row["id"], {"first": [0, 0, 0], "second": [0, 0, 0]}),
+            played = results.get(row["id"], {})
+            count = lambda deck: played[deck["kind"]]["first"][2] + played[deck["kind"]]["second"][2] if deck["kind"] in played else 0
+            used = sorted(self.store.all("SELECT MAX(id) AS id, kind FROM decks WHERE entry=? GROUP BY kind", row["id"]),
+                          key=lambda deck: (-count(deck), -deck["id"]))[:5]
+            agents.append({**self.agent_view(row), **{side: [sum(result[side][i] for result in played.values()) for i in range(3)] for side in ("first", "second")},
                            "placed": row["games"] >= PLACED, "online": row["id"] in waiting | busy,
-                           "form": [r["r"] for r in reversed(form)], "decks": [icons[d["id"]] for d in used]})
+                           "form": self.store.form(row["id"]), "decks": [deck["id"] for deck in used]})
+        icons = self.icons({number for agent in agents for number in agent["decks"]})
+        for agent in agents:
+            agent["decks"] = [icons[number] for number in agent["decks"]]
         return {
             "list": environment.effective, "season": season["number"], "status": season["status"],
             "ends": season["ends"], "engine": self.engine, "matches": total, "playing": len(playing), "first_edge": round(season["first_edge"], 1),
             "decay": season["decay"], "agents": agents,
-            "latest": self.match_view(latest[0], people, icons) if latest else None,
+            "latest": self.match_views(latest)[0] if latest else None,
             "decks": [[kind["kind"], kind["name"]] for kind in kinds.values()]}
 
-    async def deck_table(self, request):
+    def build_deck_table(self, season):
         """The second ranking: agents with a deck type. Also the types themselves, by strength."""
-        season = self.season_or_404(request)
-        _, people, _ = self.lookups(season["id"])
         kinds = self.deck_types(season["id"])
         for kind in kinds.values():
             kind |= {"first": [0, 0, 0], "second": [0, 0, 0], "agents": 0}
-        ranks = {}
-        for row in self.store.all("SELECT r.* FROM entry_ratings r JOIN entries e ON e.id=r.entry WHERE e.season=? ORDER BY r.elo DESC", season["id"]):
-            kinds[row["kind"]]["agents"] += 1
-            ranks[row["entry"], row["kind"]] = {"agent": people[row["entry"]], "kind": row["kind"], "elo": round(row["elo"], 1),
-                                                "error": round(Z95 * row["error"], 1), "first": [0, 0, 0], "second": [0, 0, 0]}
-        for row in self.store.kind_results(season["id"]):
-            for total in (kinds[row["kind"]], ranks[row["entry"], row["kind"]]):
-                for i, key in enumerate(("wins", "draws", "n")):
-                    total["first" if row["first"] else "second"][i] += row[key]
-        for row in ranks.values():
-            row["placed"] = row["first"][2] + row["second"][2] >= PLACED_DECK
-        return web.json_response({"decks": list(kinds.values()), "ranks": list(ranks.values())})
+        ratings = self.store.all("SELECT r.* FROM entry_ratings r JOIN entries e ON e.id=r.entry WHERE e.season=? ORDER BY r.elo DESC", season["id"])
+        people, results, ranks = self.people({row["entry"] for row in ratings}), self.store.results(season["id"]), []
+        for row in ratings:
+            kind, result = kinds[row["kind"]], results[row["entry"], row["kind"]]
+            kind["agents"] += 1
+            for side in ("first", "second"):
+                kind[side] = [total + more for total, more in zip(kind[side], result[side])]
+            ranks.append({"agent": people[row["entry"]], "kind": row["kind"], "elo": round(row["elo"], 1), "error": round(Z95 * row["error"], 1),
+                          **result, "placed": result["first"][2] + result["second"][2] >= PLACED_DECK})
+        return {"decks": list(kinds.values()), "ranks": ranks}
 
     async def match_list(self, request):
         season = self.season_or_404(request)
         number = lambda key: whole(request.query.get(key, ""))
         total, rows = self.store.matches(season["id"], number("agent"), number("deck"), number("before"),
                                          min(number("limit") or 20, 100))
-        _, people, icons = self.lookups(season["id"])
-        return web.json_response({"total": total, "matches": [self.match_view(row, people, icons) for row in rows]})
+        return web.json_response({"total": total, "matches": self.match_views(rows)})
 
     async def agent(self, request):
         season = self.season_or_404(request)
-        rows, people, icons = self.lookups(season["id"])
         number = int(request.match_info["entry"])
-        row = next((r for r in rows if r["id"] == number), None)
+        row = next(iter(self.entries("e.season=? AND e.id=?", season["id"], number)), None)
         if not row:
             return error(404, "没有这个 agent", "no such agent", "このエージェントはありません")
-        own, opponents = self.store.breakdown(number)
+        own, opponents = self.store.breakdown(season["id"], number)
+        people = self.people(opponents)
+        better = self.store.one("SELECT COUNT(*) AS n FROM entries WHERE season=? AND games>=? AND elo>?", season["id"], PLACED, row["elo"])["n"]
         _, recent = self.store.matches(season["id"], number, limit=10)
         history = self.store.history(number)
         step = max(1, len(history) // 400)
@@ -633,12 +664,11 @@ class Ladder:
         strengths = {row["kind"]: {"elo": round(row["elo"], 1), "error": round(Z95 * row["error"], 1)}
                      for row in self.store.all("SELECT * FROM entry_ratings WHERE entry=?", number)}
         played = lambda item: -(item[1]["first"][2] + item[1]["second"][2])
-        ranked = [r["id"] for r in rows if r["games"] >= PLACED]
         return web.json_response({
-            **self.agent_view(row), "rank": ranked.index(number) + 1 if number in ranked else None, "history": points,
+            **self.agent_view(row), "rank": better + 1 if row["games"] >= PLACED else None, "history": points,
             "decks": [{"deck": kinds[k], **strengths[k], **v} for k, v in sorted(own.items(), key=played)],
             "opponents": [{"agent": people[k], **v} for k, v in sorted(opponents.items(), key=played)],
-            "recent": [self.match_view(r, people, icons) for r in recent]})
+            "recent": self.match_views(recent)})
 
     async def replay(self, request):
         match, number = int(request.match_info["match"]), int(request.match_info["number"])
@@ -652,21 +682,29 @@ class Ladder:
             "Content-Disposition": f'attachment; filename="{match}-{number}.yrp"'})
 
     async def replay_archive(self, request):
+        """The replays of all the matches with an agent and a deck type, the latest first, packed while they are sent."""
         season = self.season_or_404(request)
-        number = lambda key: whole(request.query.get(key, ""))
-        _, rows = self.store.matches(season["id"], number("agent"), number("deck"), limit=500)
-        paths = [self.replay_path(row["id"], g["number"]) for row in rows for g in row["games"] if g["replay_sha256"]]
-
-        def build():
-            out = io.BytesIO()
-            with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED) as archive:
-                for path in paths:
-                    if path.is_file():
-                        archive.write(path, path.name)
-            return out.getvalue()
-
-        return web.Response(body=await asyncio.to_thread(build), content_type="application/zip", headers={
+        agent, kind = (whole(request.query.get(key, "")) for key in ("agent", "deck"))
+        response = web.StreamResponse(headers={
+            "Content-Type": "application/zip", "X-Accel-Buffering": "no",  # else nginx would first store it
             "Content-Disposition": f'attachment; filename="{season["ladder"]}-season{season["number"]}-replays.zip"'})
+        await response.prepare(request)
+        out = Outgoing()
+        archive, before = zipfile.ZipFile(out, "w", zipfile.ZIP_STORED), None
+
+        def add(paths):
+            for path in paths:
+                if path.is_file():
+                    archive.write(path, path.name)
+
+        while rows := self.store.matches(season["id"], agent, kind, before, BATCH)[1]:
+            before = rows[-1]["id"]
+            await asyncio.to_thread(add, [self.replay_path(row["id"], g["number"]) for row in rows for g in row["games"] if g["replay_sha256"]])
+            await response.write(out.take())
+        archive.close()
+        await response.write(out.take())
+        await response.write_eof()
+        return response
 
     async def art(self, request):
         """A deck's icon: one download per card, then served from this machine."""

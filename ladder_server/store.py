@@ -54,7 +54,14 @@ CREATE TABLE IF NOT EXISTS games(match INTEGER NOT NULL REFERENCES matches(id), 
   first TEXT NOT NULL CHECK(first IN ('a', 'b')), winner TEXT NOT NULL CHECK(winner IN ('a', 'b', 'draw')),
   reason TEXT NOT NULL, turns INTEGER, replay_sha256 TEXT, replay_bytes INTEGER, finished REAL NOT NULL,
   PRIMARY KEY(match, number));
-"""
+CREATE TABLE IF NOT EXISTS scores(season INTEGER NOT NULL REFERENCES seasons(id),
+  first INTEGER NOT NULL REFERENCES entries(id), first_kind INTEGER NOT NULL REFERENCES kinds(id),
+  second INTEGER NOT NULL REFERENCES entries(id), second_kind INTEGER NOT NULL REFERENCES kinds(id),
+  wins INTEGER NOT NULL, draws INTEGER NOT NULL, games INTEGER NOT NULL, day INTEGER NOT NULL, score REAL NOT NULL, weight REAL NOT NULL,
+  PRIMARY KEY(season, first, first_kind, second, second_kind)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS scores_second ON scores(season, second);
+"""  # scores: the finished matches added up, so that no page and no rating reads them all. It can always be made again
+#      from the games. wins and draws are those of the agent going first; score and weight have decayed up to that day.
 GAMES = 2
 PENDING = 200  # requests that may wait for the administrator
 PENDING_NEAR = 5  # and from one address
@@ -91,6 +98,10 @@ class Store:
         if "key_seed" not in {row["name"] for row in self.all("PRAGMA table_info(accounts)")}:
             self.db.execute("ALTER TABLE accounts ADD COLUMN key_seed TEXT NOT NULL DEFAULT ''")
         self.secret = own_secret(Path(path).with_name("account.secret"))
+        with self.transaction():
+            if self.one("SELECT COALESCE(SUM(games), 0) AS n FROM scores")["n"] != GAMES * self.one(
+                    "SELECT COUNT(*) AS n FROM matches WHERE status='done'")["n"]:  # written by a version without the table
+                self._count_again()
 
     def all(self, sql, *values):
         return [dict(row) for row in self.db.execute(sql, values)]
@@ -250,6 +261,7 @@ class Store:
                                  "JOIN seasons s ON s.id=e.season WHERE s.status != 'closed'"):
                 self.db.execute("UPDATE decks SET kind=? WHERE id=?",
                                 (self._kind(deck["ladder"], *classify(json.loads(deck["cards"]))), deck["id"]))
+            self._count_again()
             for season in self.all("SELECT id FROM seasons WHERE status != 'closed'"):
                 self._refit(season["id"], time.time())
 
@@ -301,11 +313,10 @@ class Store:
                         slot, slot)
 
     def pair_games(self, season):
-        rows = self.all("SELECT a, b, COUNT(*) AS n FROM matches WHERE season=? AND status='done' GROUP BY a, b", season)
         out = {}
-        for row in rows:
-            pair = frozenset((row["a"], row["b"]))
-            out[pair] = out.get(pair, 0) + GAMES * row["n"]
+        for row in self.all("SELECT first, second, SUM(games) AS n FROM scores WHERE season=? GROUP BY 1, 2", season):
+            pair = frozenset((row["first"], row["second"]))
+            out[pair] = out.get(pair, 0) + row["n"]
         return out
 
     def void(self, match, reason):
@@ -334,6 +345,7 @@ class Store:
         self.db.execute("UPDATE matches SET status='done', finished=? WHERE id=?", (now, row["id"]))
         for side in "ab":
             self.db.execute("UPDATE entries SET games=games+? WHERE id=?", (GAMES, row[side]))
+        self._count("m.id=?", row["id"])
         self._refit(row["season"], now)
         after = {side: self.one("SELECT elo, error FROM entries WHERE id=?", row[side]) for side in "ab"}
         self.db.execute("UPDATE matches SET before_a=?, after_a=?, error_a=?, before_b=?, after_b=?, error_b=? WHERE id=?",
@@ -345,25 +357,39 @@ class Store:
         with self.transaction():
             self._refit(season, time.time())
 
+    def _count(self, which, *values):
+        """Add the games of these matches to the scores."""
+        key = ("season", "first", "first_kind", "second", "second_kind")
+        for new in self.all(
+                "SELECT m.season, s.decay, CASE g.first WHEN 'a' THEN m.a ELSE m.b END AS first, CASE g.first WHEN 'a' THEN da.kind ELSE db.kind END AS first_kind, "
+                "CASE g.first WHEN 'a' THEN m.b ELSE m.a END AS second, CASE g.first WHEN 'a' THEN db.kind ELSE da.kind END AS second_kind, "
+                "CAST((g.finished + ?) / ? AS INTEGER) AS day, SUM(g.winner=g.first) AS wins, SUM(g.winner='draw') AS draws, COUNT(*) AS games "
+                "FROM matches m JOIN seasons s ON s.id=m.season JOIN games g ON g.match=m.id JOIN decks da ON da.id=m.deck_a "
+                f"JOIN decks db ON db.id=m.deck_b WHERE {which} GROUP BY 1, 3, 4, 5, 6, 7", rating.DAY_OFFSET, rating.DAY, *values):
+            place = [new[name] for name in key]
+            old = self.one(f"SELECT * FROM scores WHERE {' AND '.join(name + '=?' for name in key)}", *place) or {
+                "wins": 0, "draws": 0, "games": 0, "day": new["day"], "score": 0.0, "weight": 0.0}
+            day = max(old["day"], new["day"])
+            aged, fresh = (new["decay"] ** (day - part["day"]) for part in (old, new))
+            self.db.execute("INSERT OR REPLACE INTO scores VALUES(?,?,?,?,?,?,?,?,?,?,?)", (
+                *place, *(old[name] + new[name] for name in ("wins", "draws", "games")), day,
+                aged * old["score"] + fresh * (new["wins"] + new["draws"] / 2), aged * old["weight"] + fresh * new["games"]))
+
+    def _count_again(self):
+        self.db.execute("DELETE FROM scores")
+        self._count("m.status='done'")
+
     def _refit(self, season, now):
         decay = self.one("SELECT decay FROM seasons WHERE id=?", season)["decay"]
         today = rating.day(now)
-        rows = self.all(
-            "SELECT CASE g.first WHEN 'a' THEN m.a ELSE m.b END AS first, CASE g.first WHEN 'a' THEN da.kind ELSE db.kind END AS first_kind, "
-            "CASE g.first WHEN 'a' THEN m.b ELSE m.a END AS second, CASE g.first WHEN 'a' THEN db.kind ELSE da.kind END AS second_kind, "
-            "CAST((g.finished + ?) / 86400 AS INTEGER) AS day, COUNT(*) AS n, "
-            "SUM(CASE g.winner WHEN 'draw' THEN 0.5 WHEN g.first THEN 1.0 ELSE 0.0 END) AS score "
-            "FROM matches m JOIN games g ON g.match=m.id JOIN decks da ON da.id=m.deck_a JOIN decks db ON db.id=m.deck_b "
-            "WHERE m.season=? AND m.status='done' GROUP BY 1, 2, 3, 4, 5", rating.DAY_OFFSET, season)
+        rows = self.all("SELECT * FROM scores WHERE season=?", season)
         combinations = sorted({(row[side], row[side + "_kind"]) for row in rows for side in ("first", "second")})
         entries, kinds = (sorted(set(ids)) for ids in zip(*combinations)) if combinations else ([], [])
         index = {combination: i for i, combination in enumerate(combinations)}
         totals = {}
         for row in rows:
             weight = decay ** max(0, today - row["day"])
-            total = totals.setdefault((index[row["first"], row["first_kind"]], index[row["second"], row["second_kind"]]), [0.0, 0.0])
-            total[0] += weight * row["score"]
-            total[1] += weight * row["n"]
+            totals[index[row["first"], row["first_kind"]], index[row["second"], row["second_kind"]]] = weight * row["score"], weight * row["weight"]
         fitted = rating.fit([(entries.index(entry), kinds.index(kind)) for entry, kind in combinations], totals)
         self.db.executemany("UPDATE entries SET elo=?, error=? WHERE id=?",
                             [(*value, entry) for value, entry in zip(fitted.agents, entries)])
@@ -378,54 +404,52 @@ class Store:
     # reading
 
     def results(self, season):
-        """Per entry: [wins, draws, games] going first and second."""
+        """{(entry, deck type): {first: [wins, draws, games], second: ...}}, for the agents of a season."""
         out = {}
-        for side in "ab":
-            for row in self.all(
-                    f"SELECT m.{side} AS entry, g.first='{side}' AS first, COUNT(*) AS n, SUM(g.winner='{side}') AS wins, "
-                    f"SUM(g.winner='draw') AS draws FROM matches m JOIN games g ON g.match=m.id "
-                    f"WHERE m.season=? AND m.status='done' GROUP BY 1, 2", season):
-                total = out.setdefault(row["entry"], {"first": [0, 0, 0], "second": [0, 0, 0]})["first" if row["first"] else "second"]
-                for i, key in enumerate(("wins", "draws", "n")):
-                    total[i] += row[key]
+        for side in ("first", "second"):
+            wins = "wins" if side == "first" else "games-wins-draws"
+            for row in self.all(f"SELECT {side} AS entry, {side}_kind AS kind, SUM({wins}) AS wins, SUM(draws) AS draws, SUM(games) AS games "
+                                "FROM scores WHERE season=? GROUP BY 1, 2", season):
+                out.setdefault((row["entry"], row["kind"]), {"first": [0, 0, 0], "second": [0, 0, 0]})[side] = [row["wins"], row["draws"], row["games"]]
         return out
 
-    def breakdown(self, entry):
-        """This entry's results per own deck type and per opponent, as {key: {first: [w, d, n], second: ...}}."""
-        rows = self.all(
-            "SELECT m.a=? AS is_a, da.kind AS deck_a, db.kind AS deck_b, m.a, m.b, g.first, g.winner FROM matches m "
-            "JOIN games g ON g.match=m.id JOIN decks da ON da.id=m.deck_a JOIN decks db ON db.id=m.deck_b WHERE m.status='done' AND (m.a=? OR m.b=?)", entry, entry, entry)
+    def breakdown(self, season, entry):
+        """This entry's results per own deck type and per opponent, as {key: {first: [wins, draws, games], second: ...}}."""
         decks, opponents = {}, {}
-        for row in rows:
-            side, other = ("a", "b") if row["is_a"] else ("b", "a")
-            for table, key in ((decks, row["deck_" + side]), (opponents, row[other])):
-                total = table.setdefault(key, {"first": [0, 0, 0], "second": [0, 0, 0]})["first" if row["first"] == side else "second"]
-                total[0] += row["winner"] == side
-                total[1] += row["winner"] == "draw"
-                total[2] += 1
+        for side, other, wins in (("first", "second", "wins"), ("second", "first", "games-wins-draws")):
+            for row in self.all(f"SELECT {side}_kind AS kind, {other} AS opponent, {wins} AS wins, draws, games FROM scores WHERE season=? AND {side}=?",
+                                season, entry):
+                for table, key in ((decks, row["kind"]), (opponents, row["opponent"])):
+                    total = table.setdefault(key, {"first": [0, 0, 0], "second": [0, 0, 0]})[side]
+                    for i, name in enumerate(("wins", "draws", "games")):
+                        total[i] += row[name]
         return decks, opponents
 
-    def kind_results(self, season):
-        """Rows of deck type, agent, first or second, games, wins and draws."""
-        return [row for side in "ab" for row in self.all(
-            f"SELECT d.kind, m.{side} AS entry, g.first='{side}' AS first, COUNT(*) AS n, SUM(g.winner='{side}') AS wins, "
-            f"SUM(g.winner='draw') AS draws FROM matches m JOIN games g ON g.match=m.id JOIN decks d ON d.id=m.deck_{side} "
-            f"WHERE m.season=? AND m.status='done' GROUP BY 1, 2, 3", season)]
+    def form(self, entry, games=10):
+        """The last results of an entry, the oldest first: w, d or l."""
+        last = " UNION ALL ".join(f"SELECT * FROM (SELECT id, '{side}' AS side FROM matches WHERE {side}=? AND status='done' ORDER BY id DESC LIMIT ?)"
+                                  for side in "ab")
+        rows = self.all(f"SELECT CASE g.winner WHEN 'draw' THEN 'd' WHEN m.side THEN 'w' ELSE 'l' END AS result FROM ({last}) m "
+                        "JOIN games g ON g.match=m.id ORDER BY m.id DESC, g.number DESC LIMIT ?", entry, games, entry, games, games)
+        return [row["result"] for row in reversed(rows)]
 
     def matches(self, season, entry=None, kind=None, before=None, limit=20):
-        where, values = ["m.season=?", "m.status='done'"], [season]
+        """How many finished matches there are with this agent and deck type, and the latest of them."""
+        played, where = ["season=?"], ["season=?", "status='done'"]
+        values = [season]
         if entry:
-            where.append("(m.a=? OR m.b=?)")
+            played.append("(first=? OR second=?)")
+            where.append("(a=? OR b=?)")
             values += [entry, entry]
         if kind:
-            where.append("(da.kind=? OR db.kind=?)")
+            played.append("(first_kind=? OR second_kind=?)")
+            where.append("(deck_a IN (SELECT id FROM decks WHERE kind=?) OR deck_b IN (SELECT id FROM decks WHERE kind=?))")
             values += [kind, kind]
-        joins = "FROM matches m JOIN decks da ON da.id=m.deck_a JOIN decks db ON db.id=m.deck_b WHERE "
-        total = self.one("SELECT COUNT(*) AS n " + joins + " AND ".join(where), *values)["n"]
+        total = self.one("SELECT COALESCE(SUM(games), 0) AS n FROM scores WHERE " + " AND ".join(played), *values)["n"] // GAMES
         if before:
-            where.append("m.id<?")
+            where.append("id<?")
             values.append(before)
-        rows = self.all("SELECT m.* " + joins + " AND ".join(where) + " ORDER BY m.id DESC LIMIT ?", *values, limit)
+        rows = self.all("SELECT * FROM matches WHERE " + " AND ".join(where) + " ORDER BY id DESC LIMIT ?", *values, limit) if total else []
         for row in rows:
             row["games"] = self.all("SELECT * FROM games WHERE match=? ORDER BY number", row["id"])
         return total, rows

@@ -3,10 +3,12 @@
 import asyncio
 import hashlib
 import hmac
+import io
 import json
 import sqlite3
 import struct
 import time
+import zipfile
 
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
@@ -295,6 +297,8 @@ def test_a_game_decays_from_its_own_day(world, monkeypatch):
         midnight = (rating.day(time.time()) * rating.DAY) - rating.DAY_OFFSET
         for number, finished in ((1, midnight - 1), (2, midnight + 1)):
             t.store.db.execute("UPDATE games SET finished=? WHERE match=? AND number=?", (finished, match, number))
+        with t.store.transaction():
+            t.store._count_again()
         seen, fit = [], rating.fit
         monkeypatch.setattr(rating, "fit", lambda combinations, totals: seen.append(totals) or fit(combinations, totals))
         t.store.refit(t.store.season("md")["id"])
@@ -344,6 +348,69 @@ def test_deck_types_follow_the_rules_and_change_with_them(world):
         service.Ladder(t.ladder.config)  # an upgrade that brings other rules: the decks are sorted again at the start
         t.ladder.tables.clear()
         assert names(await t.get("/api/ladders/md/decks")) == ["New + One"]
+    scenario(world, body)
+
+
+def test_the_scores_are_the_games_added_up(world, monkeypatch):
+    async def body(t):
+        people = [await t.agent(name) for name in "ABC"]
+        now = [time.time()]
+        monkeypatch.setattr("ladder_server.store.time.time", lambda: now[0])
+        for i, winners in enumerate(("ab", "aa", ("draw", "b"), "ba", "bb", "ab")):
+            match = (await t.pair(*(people[(i + j) % 3] for j in (0, 1))))[0]["id"]
+            for number, winner in enumerate(winners, 1):
+                await t.event(match, number, winner)
+            now[0] += 30000
+
+        def picture():
+            """The scores, and the same read from the games."""
+            season, seen = t.store.season("md")["id"], {}
+            for game in t.store.all("SELECT m.*, g.first, g.winner, g.finished AS at FROM matches m JOIN games g ON g.match=m.id WHERE m.status='done'"):
+                kind = {side: t.store.one("SELECT kind FROM decks WHERE id=?", game["deck_" + side])["kind"] for side in "ab"}
+                first, second = game["first"], service.OTHER[game["first"]]
+                row = seen.setdefault((game[first], kind[first], game[second], kind[second]), [0, 0, 0, 0.0])
+                for i, more in enumerate((game["winner"] == first, game["winner"] == "draw", 1, 0.9 ** (rating.day(now[0]) - rating.day(game["at"])))):
+                    row[i] += more
+            kept = {(r["first"], r["first_kind"], r["second"], r["second_kind"]): [
+                r["wins"], r["draws"], r["games"], r["weight"] * 0.9 ** (rating.day(now[0]) - r["day"])] for r in t.store.all("SELECT * FROM scores WHERE season=?", season)}
+            assert kept.keys() == seen.keys() and all(kept[key] == pytest.approx(seen[key]) for key in seen)
+            return kept
+
+        before = picture()
+        assert sum(row[2] for row in before.values()) == 12 and sum(row[1] for row in before.values()) == 1
+        elo = lambda: [row["elo"] for row in t.store.all("SELECT elo FROM entries ORDER BY id")]
+        t.store.refit(t.store.season("md")["id"])
+        ratings, form = elo(), t.store.form(people[0]["entry"])
+        assert form == [{"a": {"a": "w", "b": "l"}, "b": {"a": "l", "b": "w"}}[side].get(g["winner"], "d") for m in t.store.all("SELECT * FROM matches ORDER BY id")
+                        for side in "ab" if m[side] == people[0]["entry"] for g in t.store.all("SELECT * FROM games WHERE match=? ORDER BY number", m["id"])]
+        t.store.db.execute("DELETE FROM scores")  # a database from before the table
+        again = Store(t.path / "data/ladder.sqlite3")
+        again.refit(again.season("md")["id"])
+        after = picture()
+        assert after.keys() == before.keys() and all(after[key] == pytest.approx(before[key]) for key in before) and elo() == pytest.approx(ratings)
+        rules = {"themes": [{"id": "all", "name": {"zh": "全", "en": "All", "ja": "全"}, "cards": [1], "need": 1}]}
+        await t.post("/api/admin/login", {"key": "admin-key"})
+        await t.post("/api/admin/act", {"action": "themes", "text": json.dumps(rules)})
+        assert picture().keys() != before.keys()
+    scenario(world, body)
+
+
+def test_all_replays_in_one_download(world, monkeypatch):
+    monkeypatch.setattr(service, "BATCH", 1)
+
+    async def body(t):
+        a, b = await t.agent("A"), await t.agent("B")
+        names = []
+        for _ in range(3):
+            match = (await t.pair(a, b))[0]["id"]
+            for number in (1, 2):
+                await t.event(match, number, "a", GOOD)
+            names = [f"{match}-1.yrp", f"{match}-2.yrp"] + names
+        for query, wanted in (("", names), (f"?agent={a['entry']}", names), ("?agent=99", [])):
+            answer = await t.client.get("/api/ladders/md/replays.zip" + query)
+            with zipfile.ZipFile(io.BytesIO(await answer.read())) as archive:
+                assert archive.namelist() == wanted and archive.testzip() is None
+                assert all(archive.read(name) == GOOD and not archive.getinfo(name).flag_bits & 8 for name in wanted)
     scenario(world, body)
 
 
