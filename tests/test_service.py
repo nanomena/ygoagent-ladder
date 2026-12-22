@@ -336,6 +336,11 @@ def test_deck_types_follow_the_rules_and_change_with_them(world):
         assert names(after) == ["Sixteen + One"] and after["decks"][0]["agents"] == 2
         await t.post("/api/admin/act", {"action": "themes", "text": ""})
         assert names(await t.get("/api/ladders/md/decks")) == names(before)
+        rules["themes"][0]["name"]["en"] = "New"
+        (t.path / "kinds/themes.json").write_text(json.dumps(rules))
+        service.Ladder(t.ladder.config)  # an upgrade that brings other rules: the decks are sorted again at the start
+        t.ladder.tables.clear()
+        assert names(await t.get("/api/ladders/md/decks")) == ["New + One"]
     scenario(world, body)
 
 

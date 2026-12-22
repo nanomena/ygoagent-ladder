@@ -1,3 +1,4 @@
+from dataclasses import replace
 import json
 import sqlite3
 import struct
@@ -75,6 +76,33 @@ def test_kinds(cards, tmp_path):
     assert classify(5, 6, 8) == "Beasts + Ritual"
     assert rules.classify(deck([5, 6, 8]))[1]["zh"] == "BeastsRitual"
     assert classify(10, 11) == "Other"
+
+
+def test_kinds_of_series(cards, tmp_path):
+    name = lambda text: {"zh": text, "en": text, "ja": text}
+    for code, series in ((20, 7), (21, 9), (22, 11), (23, 12)):
+        cards[code] = replace(cards[10], code=code, base=code, series=(series,))
+    (tmp_path / "series.json").write_text(json.dumps({f"{n:x}": [f"S{n}"] * 3 for n in (7, 9, 11, 12)}))
+
+    def rules(**more):
+        (tmp_path / "themes.json").write_text(json.dumps({"themes": [
+            {"id": "both", "name": name("Both"), "series": ["b", "c"], "copies": 6},
+            {"id": "late", "name": name("Late"), "cards": [5], "need": 1, "last": True}], **more}))
+        return kinds.Kinds(tmp_path / "themes.json", tmp_path / "changed.json", tmp_path / "series.json", cards)
+
+    plain = rules()
+    classify = lambda rules, *main: rules.classify(deck(main))[1]["en"]
+    more, fewer = [20] * 9 + [21] * 8, [20] * 8 + [21] * 9
+    assert plain.classify(deck(more))[0] == plain.classify(deck(fewer))[0] == "7+9"  # one type, whichever is more
+    assert classify(plain, *[22] * 3, *[23] * 3) == "Both"  # the series count together
+    assert classify(plain, 5) == "Late" and classify(plain, 5, *more) == "S7 + S9"
+    before = plain.fingerprint()
+    assert before == rules().fingerprint()
+    changed = rules(ignore=["7"], engines=["9"], names={"9": ["九", "Nine", "9"]})
+    assert before != changed.fingerprint()
+    assert classify(changed, *[20] * 9) == "Other"
+    assert classify(changed, *[21] * 9) == "Nine" and classify(changed, *[21] * 9, *[22] * 6) == "Both"
+    assert classify(changed, *[21] * 9, 5) == "Late"
 
 
 def test_replay_decks():

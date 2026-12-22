@@ -64,6 +64,10 @@ class Ladder:
         self.store = Store(self.data / "ladder.sqlite3")
         self.cards = decks.load_cards(config["cards"])
         self.kinds = Kinds(Path(config["kinds"]) / "themes.json", self.data / "themes.json", Path(config["kinds"]) / "series.json", self.cards)
+        sorted_by = self.data / "kinds.sha256"
+        if not sorted_by.exists() or sorted_by.read_text() != self.kinds.fingerprint():  # an upgrade changed the rules
+            self.store.classify_again(self.kinds.classify)
+            sorted_by.write_text(self.kinds.fingerprint())
         self.environments = {}
         for path in sorted(Path(config["environments"]).glob("*.json")):
             environment = decks.load_environment(path)
