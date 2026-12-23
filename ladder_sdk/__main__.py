@@ -1,11 +1,13 @@
 """python -m ladder_sdk register | check | play"""
 
 import argparse
+import contextlib
 import importlib
 import json
 import os
 from pathlib import Path
 import random
+import signal
 import sys
 import threading
 import time
@@ -18,6 +20,7 @@ from .text import LANGUAGE, say
 
 SERVER = os.environ.get("LADDER_URL", "")
 CACHE = Path(os.environ.get("LADDER_CACHE", Path.home() / ".cache" / "ladder_sdk"))
+LEAVE = 10  # seconds that leaving waits for the agent to come back from the step it is working on
 
 
 def log(text):
@@ -99,12 +102,60 @@ class Queue:
                 f"待機中（{waited}経過、対戦中 {playing} マッチ）：{why[2]}"))
 
 
-def run_slot(lobby, args, entry, picker, module, cards, slot, stop):
+class Left(Exception):
+    """The program is leaving, and the slot takes up nothing new."""
+
+
+class Seats:
+    """Which slots are in the participant's code, and their matches. Leaving ends the matches and waits for those
+    slots: a thread that is still inside a native library, such as the runtime of a model, when Python ends takes the
+    program down with it ("terminate called without an active exception", and a core dump)."""
+
+    def __init__(self):
+        self.stop, self.lock, self.inside, self.games = threading.Event(), threading.Lock(), set(), {}
+
+    @contextlib.contextmanager
+    def outside(self):
+        """Around waiting for the ladder: a slot that waits there can simply be dropped."""
+        thread = threading.current_thread()
+        with self.lock:
+            self.inside.discard(thread)
+        yield
+        with self.lock:
+            if self.stop.is_set():
+                raise Left
+            self.inside.add(thread)
+
+    def leave(self):
+        """False if a slot is still in the participant's code after LEAVE seconds, or when asked to leave once more."""
+        busy = []
+        try:
+            with self.lock:
+                self.stop.set()
+                busy += self.inside
+            for game in list(self.games.values()):
+                game.leave()
+            deadline = time.monotonic() + LEAVE
+            for thread in busy:
+                thread.join(max(0, deadline - time.monotonic()))
+        except KeyboardInterrupt:
+            pass
+        return not any(thread.is_alive() for thread in busy)
+
+
+def interrupted(*_signal):
+    raise KeyboardInterrupt
+
+
+def run_slot(lobby, args, entry, picker, module, cards, slot, seats):
     from .duel import Match
-    failures, last, done, wanted, tell = 0, None, None, picker(), Queue()
+    failures, last, done, wanted, tell, stop = 0, None, None, picker(), Queue(), seats.stop
     while not stop.is_set():
         try:
-            answer = lobby.wait(entry, slot, wanted, done)
+            with seats.outside():
+                answer = lobby.wait(entry, slot, wanted, done)
+        except Left:
+            return
         except LobbyError as problem:
             log(say(f"天梯拒绝了请求：{problem}", f"the ladder refused: {problem}", f"ラダーに拒否されました：{problem}"))
             stop.set()
@@ -127,13 +178,22 @@ def run_slot(lobby, args, entry, picker, module, cards, slot, stop):
                     f"第 {number} マッチ：{outcome[2]}、{result.turns} ターン"))
 
         try:
-            Match(match, module, cards, args.name, finished=finished).play()
+            game = seats.games[slot] = Match(match, module, cards, args.name, finished=finished)
+            if stop.is_set():
+                return
+            game.play()
         except (OSError, TimeoutError) as problem:
+            if stop.is_set():
+                return
             failures += 1
             log(say(f"第 {match['id']} 场连接断开（对手离开或网络中断）：{problem}",
                     f"match {match['id']}: disconnected (the opponent left, or the network failed): {problem}",
                     f"第 {match['id']} マッチの接続が切れました（相手の退出、または通信エラー）：{problem}"))
-            time.sleep(min(30, 2 ** failures))
+            try:
+                with seats.outside():
+                    stop.wait(min(30, 2 ** failures))
+            except Left:
+                return
             continue
         except Exception:
             traceback.print_exc()
@@ -141,6 +201,8 @@ def run_slot(lobby, args, entry, picker, module, cards, slot, stop):
                     "エージェントでエラーが発生したため終了します。途中のマッチは負けになります。"))
             stop.set()
             return
+        finally:
+            seats.games.pop(slot, None)
         done, wanted = match["id"], picker()
 
 
@@ -162,12 +224,17 @@ def play(args):
                 f"SDK {newest} is out, this is {__version__}; you can go on playing. Download: {lobby.url}/files/sdk.zip",
                 f"SDK {newest} が公開されています（使用中は {__version__}）。このまま参加できます。ダウンロード：{lobby.url}/files/sdk.zip"))
     cards = CardPool(lobby.card_database(CACHE))
-    picker, stop = Picker(module, entered["decks"]), threading.Event()
+    picker, seats = Picker(module, entered["decks"]), Seats()
     slots = [claim(CACHE / "slots", entered["entry"]) for _ in range(args.parallel)]
-    threads = [threading.Thread(target=run_slot, daemon=True, args=(lobby, args, entered["entry"], picker, module, cards, slot, stop))
+    threads = [threading.Thread(target=run_slot, daemon=True, args=(lobby, args, entered["entry"], picker, module, cards, slot, seats))
                for slot, _ in slots]
+    seats.inside.update(threads)
     for thread in threads:
         thread.start()
+    try:
+        signal.signal(signal.SIGTERM, interrupted)  # ended by the system or by kill: leave as after Ctrl+C
+    except ValueError:  # play() runs in a thread of somebody's own program
+        pass
     try:
         for thread in threads:
             while thread.is_alive():
@@ -175,6 +242,12 @@ def play(args):
     except KeyboardInterrupt:
         log(say("已退出。3 分钟内没有重新上线，正在打的比赛会判负。", "stopped; a running match counts as lost unless you are back within 3 minutes.",
                 "終了しました。3 分以内に戻らなければ、進行中のマッチは負けになります。"))
+        if not seats.leave():
+            log(say("agent 这一步还没有算完，不再等它，直接结束进程。", "the agent is still working on its step; ending the program without waiting for it.",
+                    "エージェントの処理がまだ終わっていないため、待たずにプログラムを終了します。"))
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os._exit(0)  # Python would end the thread inside the agent's library, and that can crash
 
 
 def check(args):

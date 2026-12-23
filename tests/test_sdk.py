@@ -1,9 +1,16 @@
+import gzip
 import http.client
+import http.server
 import io
+import json
+import signal
 import socket
+import sqlite3
 import struct
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -109,6 +116,127 @@ def test_a_room_that_does_not_let_the_agent_in_is_left_in_time(monkeypatch, arri
         match.play()
     assert seen == waits and now[0] == 130
     assert (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1) in options  # else a dead connection would keep the seat
+
+
+def test_leaving_ends_a_match_at_once():
+    room = socket.create_server(("127.0.0.1", 0))
+    match = duel.Match({"id": 1, "host": "127.0.0.1", "port": room.getsockname()[1], "code": "c", "games": 2, "played": 0, "goes_first": True,
+                        "deck": {"name": "d", "main": [1], "extra": []}},
+                       SimpleNamespace(choose=lambda state: 0), SimpleNamespace(cards={}), "x")
+    threading.Timer(0.3, match.leave).start()
+    started = time.monotonic()
+    with pytest.raises(OSError):  # the room says nothing, and the wait for it would last 30 seconds
+        match.play()
+    assert time.monotonic() - started < 5
+    with pytest.raises(OSError):  # and a match that was left is not taken up again
+        match.play()
+    room.close()
+
+
+def test_leaving_waits_for_the_slots_that_are_in_the_agent(monkeypatch):
+    started, entered, release, waiting, gate = [], threading.Event(), threading.Event(), threading.Event(), threading.Event()
+
+    class Game:
+        def __init__(self, match, *_rest, **_more):
+            started.append(match["id"])
+            self.left = False
+
+        def leave(self):
+            self.left = True
+
+        def play(self):
+            entered.set()
+            assert release.wait(5)  # the agent is at its step
+            if self.left:
+                raise BrokenPipeError
+
+    class Ladder:
+        def wait(self, *_asked):
+            waiting.set()
+            assert gate.wait(5)
+            return {"match": {"id": 1, "deck": {"name": "d"}}}
+
+    def slot(seats):
+        thread = threading.Thread(target=command.run_slot, daemon=True, args=(
+            Ladder(), SimpleNamespace(name="x"), 1, lambda: 0, None, None, "s", seats))
+        seats.inside.add(thread)
+        thread.start()
+        return thread
+
+    monkeypatch.setattr(duel, "Match", Game)
+    monkeypatch.setattr(command, "LEAVE", 0.3)
+    monkeypatch.setattr(command, "log", lambda text: None)
+    gate.set()
+    seats = command.Seats()
+    thread = slot(seats)
+    assert entered.wait(5) and not seats.leave() and thread.is_alive()  # Python must not end under the agent
+    release.set()
+    assert seats.leave() and not thread.is_alive() and started == [1] and not seats.games
+    gate.clear()
+    waiting.clear()
+    seats = command.Seats()
+    thread = slot(seats)
+    assert waiting.wait(5) and seats.leave()  # a slot that waits for the ladder is not waited for,
+    gate.set()
+    thread.join(5)
+    assert not thread.is_alive() and started == [1]  # and it does not take up the match it is given then
+
+
+@pytest.mark.parametrize("busy, waited_for", [(1.5, True), (60, False)])
+def test_a_program_that_is_ended_leaves_in_order(tmp_path, busy, waited_for):
+    """The agent is at a step when the program is told to end: it is waited for, for LEAVE seconds at most."""
+    with sqlite3.connect(tmp_path / "cards.cdb") as db:
+        db.execute("CREATE TABLE datas(id, alias, setcode, type, level, atk, def, race, attribute)")
+        db.execute("CREATE TABLE texts(id, name)")
+    cards, room = gzip.compress((tmp_path / "cards.cdb").read_bytes()), socket.create_server(("127.0.0.1", 0))
+    match = {"id": 1, "host": "127.0.0.1", "port": room.getsockname()[1], "code": "c", "games": 2, "played": 0, "goes_first": True,
+             "deck": {"name": "d", "main": [1], "extra": []}}
+    answers = {"/api/enter": {"entry": 1, "season": 1, "environment": "e", "update": None, "decks": [{"name": "d", "digest": "x"}]},
+               "/api/wait": {"match": match}}
+
+    class Ladder(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.reply(cards)
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.reply(json.dumps(answers[self.path]).encode())
+
+        def reply(self, body):
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_text):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Ladder)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    (tmp_path / "slow_agent.py").write_text(f"import time\n\n\ndef new_game(info):\n    time.sleep({busy})\n\n\ndef choose(state):\n    return 0\n")
+    (tmp_path / "key").write_text("key")
+    program = subprocess.Popen(
+        [sys.executable, "-u", "-m", "ladder_sdk", "play", "--server", f"http://127.0.0.1:{server.server_port}", "--key-file", str(tmp_path / "key"),
+         "--ladder", "md", "--agent", str(tmp_path / "slow_agent.py"), "--name", "x", "--version", "1", "--deck", str(ROOT / "example.ydk")],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=ROOT,
+        env={"LADDER_LANG": "en", "LADDER_CACHE": str(tmp_path / "cache"), "PYTHONDONTWRITEBYTECODE": "1", "PATH": ""})
+    try:
+        said = ""
+        while "match 1 with" not in said:
+            line = program.stdout.readline()
+            assert line, said
+            said += line
+        time.sleep(0.3)  # now the slot is in new_game
+        started = time.monotonic()
+        program.send_signal(signal.SIGTERM)
+        said += program.communicate(timeout=command.LEAVE + 20)[0]
+        took = time.monotonic() - started
+    finally:
+        program.kill()
+        server.shutdown()
+        room.close()
+    assert program.returncode == 0 and "stopped;" in said and "Traceback" not in said, said
+    assert ("without waiting" not in said and busy - 1 < took < busy + 5) if waited_for else ("without waiting" in said and took < command.LEAVE + 8), said
 
 
 def test_a_name_beyond_16_bits_can_be_sent():

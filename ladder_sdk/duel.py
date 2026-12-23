@@ -83,7 +83,7 @@ class Match:
         self.assignment, self.module, self.cards, self.name = assignment, module, cards, name
         self.timeout, self.finished = timeout, finished
         self.played = assignment["played"]
-        self.stream = None
+        self.stream, self.left = None, False
         self.client = self._fresh()
 
     def _fresh(self):
@@ -140,6 +140,15 @@ class Match:
         if message == C.MSG_WIN:
             self._finish(payload)
 
+    def leave(self):
+        """From another thread: play() ends with an OSError at once, also while it waits for the server."""
+        self.left = True
+        if self.stream is not None:
+            try:
+                self.stream.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
     def play(self):
         """Play until the match ends. Raises if the connection breaks before that."""
         self.running, self.last_win, self.over = False, None, False
@@ -149,6 +158,8 @@ class Match:
             keep_alive(self.stream.sock)
             deadline = time.monotonic() + JOIN
             while self.played < self.assignment["games"]:
+                if self.left:
+                    raise ConnectionAbortedError
                 joining = self.client.host_info is None
                 left = deadline - time.monotonic() if joining else self.timeout
                 try:

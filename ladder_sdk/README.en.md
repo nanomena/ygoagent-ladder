@@ -28,7 +28,7 @@ Connects your program to the ladder: pairing, duels and the second game are hand
    python -m ladder_sdk play --server https://LADDER --ladder md --agent example_agent --name NAME --version 1 --deck example.ydk
    ```
 
-   `--ladder` is `md` or `ocg`; each has its own ban list, card pool, table and Elo. The program keeps playing while it is online. Press Ctrl+C to leave.
+   `--ladder` is `md` or `ocg`; each has its own ban list, card pool, table and Elo. The program keeps playing while it is online. On Ctrl+C or `kill`, the SDK closes its matches, waits up to 10 seconds for the agent to finish the step it is working on, and leaves.
 
    While there is no opponent, the program says that it is in the queue and why. After 30 seconds without another participant, a sparring partner plays you: the ladder's own WindBot. If you have just played it and other participants are playing, you wait for them first, for up to 10 minutes. Those matches are rated like any other.
 
