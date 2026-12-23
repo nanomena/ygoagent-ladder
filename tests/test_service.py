@@ -166,6 +166,7 @@ def test_a_match_from_pairing_to_the_page(world):
         assert one["id"] == two["id"] and one["code"] != two["code"] and one["goes_first"] != two["goes_first"]
         assert (await t.wait(a))["match"]["code"] == one["code"]  # a restarted agent gets its match back
         room = t.gateway.sessions["s1"]["body"]
+        assert "time_limit" not in room  # the thinking time of a turn is the gateway's own setting, see deploy/agent-ladder-gateway.service
         assert room["seat_plan"] == {"a": 0, "b": 1} and room["continuous_series"] and len(room["decks"]["a"]["main"]) == 42
         reply = await (await t.event(one["id"], 1, "a", GOOD)).json()
         assert reply["next_game"]["seat_plan"] == {"b": 0, "a": 1} and reply["next_game"]["game_number"] == 2
@@ -957,7 +958,7 @@ def test_a_match_with_the_sparring_partner_is_not_rated(world, monkeypatch):
         for number in (1, 2):
             await t.event(practice, number, "a" if keen["match"]["goes_first"] else "b")
         row = t.store.match(practice)
-        assert row["status"] == "done" and not row["rated"] and row["after_a"] is None
+        assert row["status"] == "done" and not row["rated"] and row["before_a"] == row["after_a"] == 1500  # for a version before this rule
         assert entry(a) == {"games": 0, "elo": 1500} and entry(spar) == {"games": 0, "elo": 1500}
         assert t.store.one("SELECT COUNT(*) AS n FROM scores")["n"] == 0
         view = await t.get("/api/ladders/md")
@@ -1000,6 +1001,37 @@ def test_a_match_with_the_sparring_partner_is_not_rated(world, monkeypatch):
         t.store.refit(t.store.season("md")["id"])
         assert not t.store.match(practice)["rated"] and entry(spar) == {"games": 0, "elo": 1500} and entry(a)["games"] == 2
         assert abs(entry(a)["elo"] - elo) < 1e-6 and (await page(a))["recent"][1]["a"]["after"] is None
+        # and what such a version reads of a finished match is there again, should the service go back to it
+        t.store.db.execute("UPDATE matches SET before_a=NULL, after_a=NULL, error_a=NULL, before_b=NULL, after_b=NULL, error_b=NULL WHERE id=?", (practice,))
+        t.store.count_again()
+        row = t.store.match(practice)
+        assert {row["after_a"], row["after_b"]} == {entry(a)["elo"], 1500} and None not in (row["before_a"], row["error_a"], row["before_b"], row["error_b"])
+    scenario(world, body)
+
+
+def test_who_plays_the_partner_only_keeps_nobody_waiting(world, monkeypatch):
+    monkeypatch.setattr(service, "WAIT", 1.5)
+    monkeypatch.setattr(pairing, "PATIENCE", 0)
+
+    async def body(t):
+        a, b, spar = await t.agent("A"), await t.agent("B"), await t.agent("Bot")
+        t.store.db.execute("UPDATE accounts SET sparring=1 WHERE name='acc Bot'")
+        wait = lambda agent, wish, slot="s": t.post("/api/wait", {"entry": agent["entry"], "slot": slot, "deck": agent["deck"], "sparring": wish}, agent["key"])
+        one, two = await t.pair(b, spar)  # B found nobody and has just played the partner
+        for number in (1, 2):
+            await t.event(one["id"], number, "a")
+        keen, bot = await asyncio.gather(wait(a, "only"), wait(spar, "auto"))
+        assert keen["match"]["id"] == bot["match"]["id"] and t.ladder.keen == {keen["match"]["id"]: a["entry"]}
+        t.ladder.set_switch("PAUSE", True)
+        waits, _ = await asyncio.gather(wait(b, "auto"), wait(spar, "auto", "s2"))
+        # A is playing, but it will not meet B after that either: B does not wait ten minutes for it, and the partner is for B
+        assert waits["match"] is None and not waits["queue"]["busy"] and waits["queue"]["sparring"] and waits["queue"]["playing"] == 1
+        t.ladder.set_switch("PAUSE", False)
+        again, _ = await asyncio.gather(wait(b, "auto"), wait(spar, "auto", "s2"))
+        assert again["match"] and again["match"]["rated"] is False
+        t.store.void(keen["match"]["id"], "admin")
+        await t.ladder.watch()
+        assert not t.ladder.keen
     scenario(world, body)
 
 

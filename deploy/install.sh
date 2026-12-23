@@ -1,7 +1,7 @@
 #!/bin/bash
 # Install or update the ladder on this machine, as root:
 #   deploy/install.sh PUBLIC_IP GATEWAY_DIR [ENGINE_DIR]
-# GATEWAY_DIR: ygo-model-duel-server with both patches/gateway-*.patch. ENGINE_DIR: the built engine with
+# GATEWAY_DIR: ygo-model-duel-server with the three patches/gateway-*.patch. ENGINE_DIR: the built engine with
 # patches/engine-replay-per-game.patch, needed the first time. docs/deploy.md tells how to prepare both.
 # TEST=1 installs a second ladder beside the first, with its own data, keys and engine: the test server. Its names end
 # in -test, its pages are on port 8443 and its duels on 6010; it uses the certificate of the first.

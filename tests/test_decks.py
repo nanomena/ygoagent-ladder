@@ -1,5 +1,7 @@
 from dataclasses import replace
 import json
+from pathlib import Path
+import re
 import sqlite3
 import struct
 
@@ -130,6 +132,16 @@ def test_replay_decks():
     for bad in (b"", head, head + body[:100], b"zip " + head[4:] + body):
         with pytest.raises(ValueError):
             replays.decks(bad)
+
+
+def test_the_thinking_time_is_the_same_wherever_it_is_written():
+    root = Path(__file__).resolve().parents[1]
+    seconds = re.search(r"^Environment=PVP_TIME_LIMIT_SECONDS=(\d+)$", (root / "deploy/agent-ladder-gateway.service").read_text(), re.M).group(1)
+    assert 1 <= int(seconds) <= 999  # what a room of the engine takes
+    for name, words in (("docs/design.md", f"每回合思考时间共 {seconds} 秒"), ("ladder_sdk/README.md", f"每回合思考时间共 {seconds} 秒"),
+                        ("ladder_sdk/README.en.md", f"{seconds} seconds of thinking time per turn"), ("ladder_sdk/README.ja.md", f"1 ターン {seconds} 秒")):
+        assert words in (root / name).read_text(encoding="utf-8"), name
+    assert "PVP_TIME_LIMIT_SECONDS" in (root / "patches/gateway-turn-time.patch").read_text()
 
 
 def test_pairing():

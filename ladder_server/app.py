@@ -142,6 +142,7 @@ class Ladder:
         self.told = {}  # slot: the match it was last given; from then on the match counts for it
         self.asking = {}  # slot: how many of its requests are waiting now
         self.leaving = set()  # slots that left before they were told the match that was being made for them
+        self.keen = {}  # match that is being played: the entry that is in it because it asked for the partner only
         self.places = {}  # match that is being played: where its two slots were in the queue, for the one whose opponent leaves
         self.departing = set()  # requests to leave that are still being carried out
         self.wishes = {}  # slot in the queue: "never" or "only", if it asked for no sparring partner or for nobody else
@@ -422,12 +423,15 @@ class Ladder:
         return not other["sparring"] and other["id"] != one["id"] and (other["account"] != one["account"] or bool(other["internal"]))
 
     def running(self, season):
-        """The two entries of each match that is being played."""
-        return [(self.store.entry(match["a"]), self.store.entry(match["b"])) for match in self.store.playing() if match["season"] == season]
+        """The two entries of each match that is being played, and the one of them that asked for the partner only."""
+        return [(self.store.entry(match["a"]), self.store.entry(match["b"]), self.keen.get(match["id"]))
+                for match in self.store.playing() if match["season"] == season]
 
     def busy(self, entry, playing):
-        """Whether somebody this one may meet is playing a third."""
-        return any(self.fits(entry, other) for match in playing if entry["id"] not in (match[0]["id"], match[1]["id"]) for other in match)
+        """Whether somebody this one may meet is playing a third. Who plays the partner because it asked for nobody else
+        is not worth the wait: it will ask for the partner again."""
+        return any(self.fits(entry, other) for a, b, keen in playing if entry["id"] not in (a["id"], b["id"])
+                   for other in (a, b) if other["id"] != keen)
 
     def patient(self, slot, entry, playing):
         """Whether this slot, after a match with the sparring partner, waits longer for somebody who is playing or has just finished."""
@@ -501,6 +505,9 @@ class Ladder:
         if number is None:  # the season was closed meanwhile
             return False
         self.places[number] = {}
+        for slot, (entry, *_) in zip(slots, people):
+            if self.wishes.get(slot) == "only":
+                self.keen[number] = entry["id"]
         for slot in slots:
             self.opening[slot] = self.waiting.pop(slot)[3]
             self.places[number][slot] = self.queued.pop(slot, None)
@@ -643,6 +650,7 @@ class Ladder:
         running = {match["id"] for match in playing}
         self.told = {slot: number for slot, number in self.told.items() if number in running}
         self.places = {number: places for number, places in self.places.items() if number in running}
+        self.keen = {number: entry for number, entry in self.keen.items() if number in running}
         for match in playing:
             age = now - max(match["created"], self.born)
             if not match["session"]:

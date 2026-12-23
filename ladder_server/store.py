@@ -356,14 +356,14 @@ class Store:
                         (sha256, size, match, number))
 
     def _finish(self, row, now):
-        self.db.execute("UPDATE matches SET status='done', finished=? WHERE id=?", (now, row["id"]))
-        if not row["rated"]:  # kept and shown with its replays; the ratings, the results and the games of an entry are as before
-            return
         before = {side: self.one("SELECT elo FROM entries WHERE id=?", row[side])["elo"] for side in "ab"}
-        for side in "ab":
-            self.db.execute("UPDATE entries SET games=games+? WHERE id=?", (GAMES, row[side]))
-        self._count("m.id=?", row["id"])
-        self._refit(row["season"], now)
+        self.db.execute("UPDATE matches SET status='done', finished=? WHERE id=?", (now, row["id"]))
+        if row["rated"]:  # else it is kept and shown with its replays, and the ratings, the results and the games of an entry stay
+            for side in "ab":
+                self.db.execute("UPDATE entries SET games=games+? WHERE id=?", (GAMES, row[side]))
+            self._count("m.id=?", row["id"])
+            self._refit(row["season"], now)
+        # noted for a match that moved nothing too: a version of the service before this rule reads these of every finished match
         after = {side: self.one("SELECT elo, error FROM entries WHERE id=?", row[side]) for side in "ab"}
         self.db.execute("UPDATE matches SET before_a=?, after_a=?, error_a=?, before_b=?, after_b=?, error_b=? WHERE id=?",
                         (before["a"], after["a"]["elo"], after["a"]["error"],
@@ -433,6 +433,10 @@ class Store:
         self.db.execute(f"UPDATE matches SET rated=0 WHERE rated AND {running} AND (a IN ({partner}) OR b IN ({partner}))")
         played = " + ".join(f"(SELECT COUNT(*) FROM matches WHERE {side}=entries.id AND status='done' AND rated)" for side in "ab")
         self.db.execute(f"UPDATE entries SET games=? * ({played}) WHERE {running}", (GAMES,))
+        for side in "ab":  # what a version before this rule reads of every finished match
+            noted = ", ".join(f"{name}_{side}=(SELECT {value} FROM entries WHERE id=matches.{side})"
+                              for name, value in (("before", "elo"), ("after", "elo"), ("error", "error")))
+            self.db.execute(f"UPDATE matches SET {noted} WHERE status='done' AND rated=0 AND after_{side} IS NULL")
         self.db.execute("DELETE FROM scores")
         self._count("m.status='done'")
 
