@@ -1,21 +1,26 @@
 #!/bin/bash
 # Install or update the ladder on this machine, as root:
 #   deploy/install.sh PUBLIC_IP GATEWAY_DIR [ENGINE_DIR]
-# GATEWAY_DIR: ygo-model-duel-server with both patches/gateway-*.patch. ENGINE_DIR: the built engine with
+# GATEWAY_DIR: ygo-model-duel-server with the three patches/gateway-*.patch. ENGINE_DIR: the built engine with
 # patches/engine-replay-per-game.patch, needed the first time. docs/deploy.md tells how to prepare both.
 # TEST=1 installs a second ladder beside the first, with its own data, keys and engine: the test server. Its names end
 # in -test, its pages are on port 8443 and its duels on 6010; it uses the certificate of the first.
 # WINDBOT=DIR (made by bots/build-windbot.sh; needs Mono) also installs or updates the sparring partner. Without it an
 # installed one stays as it is, and one whose service was disabled stays off.
 # Expects Node in /opt/node, certbot in /opt/certbot, nginx and sqlite3. Data and keys are never overwritten.
+# ROOMS=N: matches at once. Without it an update keeps the number that is installed; a first install takes 6.
 # An update pauses matchmaking, waits for the running matches and backs up the database first.
 set -euo pipefail
-host=$1 gateway=$2 engine=${3:-} rooms=${ROOMS:-6}
+host=$1 gateway=$2 engine=${3:-}
 here=$(cd "$(dirname "$0")/.." && pwd)
 name=agent-ladder test= units=(engine gateway web daily cert watch windbot)
 if [ -n "${TEST:-}" ]; then
     name=agent-ladder-test test=--test units=(engine gateway web windbot)
 fi
+rooms=${ROOMS:-$(sed -n 's/^ExecStart=.*[[:space:]]--max-rooms[[:space:]=]\{1,\}\([0-9][0-9]*\).*/\1/p' "/etc/systemd/system/$name-web.service" 2>/dev/null | head -1 || true)}
+rooms=${rooms:-6}
+[[ $rooms =~ ^[1-9][0-9]*$ ]] || { echo "ROOMS must be a number above 0: $rooms" >&2; exit 1; }
+echo "matches at once: $rooms"
 root=/opt/$name state=/var/lib/$name etc=/etc/$name windbot=${WINDBOT:-}
 [ -n "$windbot" ] || [ ! -d "$root/windbot" ] || windbot=installed
 fill() {
@@ -25,13 +30,15 @@ fill() {
     fi
 }
 base=$root/engine/resources/current/ygopro/base
+grep -q PVP_TIME_LIMIT_SECONDS "$gateway/pvp/server.py" || {  # else a turn would keep the gateway's own time, not the unit's
+    echo "GATEWAY_DIR lacks patches/gateway-turn-time.patch" >&2; exit 1; }
 . "$here/deploy/drain.sh"
 trap resume EXIT
 
 id ladder >/dev/null 2>&1 || useradd --system --home-dir "$state" --shell /usr/sbin/nologin ladder
 install -d "$root" /var/www/acme
 install -d -o root -g ladder -m 750 "$etc"
-install -d -o ladder -g ladder -m 750 "$state" "$state"/{engine,gateway,gateway/provisioning,ladder,ladder/backups}
+install -d -o ladder -g ladder -m 750 "$state" "$state"/{engine,gateway,gateway/provisioning,ladder,ladder/backups,ladder/replay-archive}
 for secret in pvp admin; do
     [ -s "$etc/$secret.key" ] || openssl rand -hex 32 > "$etc/$secret.key"
 done

@@ -1,4 +1,4 @@
-"""python -m ladder_server serve|accounts|approve|disable|key|new-key|sparring|season-open|season-close|watch"""
+"""python -m ladder_server serve|accounts|approve|disable|key|new-key|sparring|season-open|season-close|replays|watch"""
 
 import argparse
 import datetime
@@ -7,7 +7,7 @@ from pathlib import Path
 
 from aiohttp import web
 
-from . import decks, rating, watch
+from . import archive, decks, rating, watch
 from .store import Store
 
 
@@ -51,6 +51,9 @@ def main():
     sparring = commands.add_parser("sparring", help="an account for the ladder's own agents; they play those who find nobody else")
     sparring.add_argument("name")
     sparring.add_argument("--key-file", type=Path, required=True, help="where to put its key")
+    kept = commands.add_parser("replays", help="the night's work on the replays: labels, packed folders for the backup, and room when the disk fills")
+    kept.add_argument("--limit-gb", type=float, help="when replays take more, the oldest folders that the backup holds are removed")
+    kept.add_argument("--held", type=Path, help="the file in which the backup's machine says what it holds")
     faults = commands.add_parser("watch", help="look for faults once and tell the administrator")
     faults.add_argument("--url", required=True, help="the service itself, without nginx")
     faults.add_argument("--public-host", help="where the HTTPS pages are")
@@ -84,6 +87,12 @@ def main():
         store.open_season(decks.load_environment(args.environment), ends, args.decay, args.trial)
     elif args.command == "season-close":
         store.close_season(args.ladder)
+    elif args.command == "replays":
+        try:
+            print("\n".join(archive.keep(args.data, store, None if args.limit_gb is None else int(args.limit_gb * 2 ** 30), args.held)) or "nothing new")
+        except archive.Full as problem:
+            print("\n".join(problem.said))
+            raise SystemExit(str(problem))
     elif args.command == "sparring":
         with args.key_file.open("x") as out:  # an existing file is never overwritten
             number, key = store.register(args.name, "sparring " + args.name)

@@ -19,10 +19,10 @@ import zipfile
 from aiohttp import ClientError, ClientSession, ClientTimeout, web
 from PIL import Image
 
-from . import decks, notify, pairing, rating, replays, sdk
+from . import archive, decks, notify, pairing, rating, replays, sdk
 from .admin import Admin
 from .decks import Refused
-from .kinds import OWN, Kinds
+from .kinds import Kinds
 from .store import GAMES, Store
 
 LOG = logging.getLogger("ladder")
@@ -35,11 +35,13 @@ LONGEST = 3 * 3600
 AWAY = 10  # an agent that did not ask again for this long has left the queue
 FRESH = 3  # seconds a ranking is reused, so that many viewers cost one query
 BATCH = 200  # matches packed at a time, when all replays are downloaded
+LABELS = 1000  # matches whose labels are one file of that download
 REASONS = {0: "surrender", 1: "lp", 2: "deckout", 3: "timeout"}
 ART = "https://images.ygoprodeck.com/images/cards_cropped/{}.jpg"
 Z95 = 1.96
 PLACED = 30  # games before an agent gets a rank
 PLACED_DECK = 10  # and before it gets one with a deck type
+WISHES = ("never", "only")  # what a waiting slot may ask for instead of the usual: no sparring partner, or nobody else
 OTHER = {"a": "b", "b": "a"}
 
 
@@ -127,6 +129,7 @@ class Ladder:
         self.card_tag = f'"{hashlib.sha256(self.card_file).hexdigest()[:32]}"'
         self.waiting = {}  # slot: (entry, deck, slot, future)
         self.queued = {}  # slot: (entry, waiting since, last seen), across the many requests of one wait
+        self.limited = {}  # slot: when it was last kept from a match by the limit of its key or agent
         self.sparred = {}  # slot whose last match was against a sparring partner: when somebody it could wait for was last playing
         self.quiet_until = 0  # after a message to the administrator failed
         self.opening = {}  # slot: the future of the match whose room is being opened
@@ -138,6 +141,13 @@ class Ladder:
         self.engine_seen = 0
         self.held_until = 0  # no new rooms before this, after the gateway failed
         self.resting = {}  # slot: when it may be paired again
+        self.told = {}  # slot: the match it was last given; from then on the match counts for it
+        self.asking = {}  # slot: how many of its requests are waiting now
+        self.leaving = set()  # slots that left before they were told the match that was being made for them
+        self.keen = {}  # match that is being played: the entry that is in it because it asked for the partner only
+        self.places = {}  # match that is being played: where its two slots were in the queue, for the one whose opponent leaves
+        self.departing = set()  # requests to leave that are still being carried out
+        self.wishes = {}  # slot in the queue: "never" or "only", if it asked for no sparring partner or for nobody else
         self.tables = {}  # (season, ranking): (when, answer)
         self.admin = Admin(self, config["admin_key"])
         for name in ("replays", "art"):
@@ -232,6 +242,7 @@ class Ladder:
         used = sdk.version(request)
         entry = self.store.enter(account["id"], season["id"], name, version, registered, used)
         return web.json_response({"entry": entry, "season": season["number"], "environment": environment.id, "update": sdk.NEWEST if sdk.older(used, sdk.NEWEST) else None,
+                                  "limits": {"key": pairing.PER_KEY, "agent": pairing.PER_AGENT},
                                   "decks": [{"name": d["name"], "digest": d["digest"]} for d in registered]})
 
     @staticmethod
@@ -245,10 +256,11 @@ class Ladder:
         deck = decks.parse_ydk(str(item["ydk"]))
         found = decks.check(deck, environment, self.cards)
         kind = self.kinds.of(deck, title, partner) if not found else ("", {}, 0)
-        icon = item.get("icon") or kind[2]
-        if not found and icon not in deck["main"] + deck["extra"]:
+        chosen = item.get("icon")  # the participant's own picture for this deck; a deck without one is shown with its type's
+        if not found and chosen and chosen not in deck["main"] + deck["extra"]:
             found = [("图标要用卡组里的卡", "the icon must be a card of the deck", "アイコンはデッキのカードから選んでください")]
-        return {"digest": decks.digest(deck), "name": title, "icon": icon, "cards": deck, "kind": kind}, found
+        icon = chosen or (0 if found else decks.representative(deck, self.cards))  # its own card also for a deck without a type
+        return {"digest": decks.digest(deck), "name": title, "icon": icon, "chosen": bool(chosen), "cards": deck, "kind": kind}, found
 
     async def check_decks(self, request):
         """Whether decks may play, for anybody: no account is needed and nothing is kept."""
@@ -273,7 +285,7 @@ class Ladder:
         side = "a" if match["slot_a"] == slot else "b"
         deck = self.store.one("SELECT digest, name, cards FROM decks WHERE id=?", match["deck_" + side])
         return {"id": match["id"], "host": self.config["public_host"], "port": self.config["tcp_port"],
-                "code": json.loads(match["codes"])[side], "games": GAMES, "goes_first": side == "a",
+                "code": json.loads(match["codes"])[side], "games": GAMES, "goes_first": side == "a", "rated": bool(match["rated"]),
                 "played": len(self.store.all("SELECT 1 FROM games WHERE match=?", match["id"])),
                 "deck": {"digest": deck["digest"], "name": deck["name"], **json.loads(deck["cards"])}}
 
@@ -285,6 +297,7 @@ class Ladder:
         entry = self.store.entry(int(body["entry"]))
         if not entry or entry["account"] != account["id"]:
             raise Refused("没有这个报名记录", "no such entry", "この参加登録はありません")
+        self.leaving.discard(slot)  # it is here
         match = self.store.match_of_slot(slot)
         deadline = time.monotonic() + WAIT
         while match and match["id"] == body.get("done"):  # played, but the gateway has not reported it yet
@@ -293,7 +306,7 @@ class Ladder:
             await asyncio.sleep(0.5)
             match = self.store.match_of_slot(slot)
         if match:
-            return web.json_response({"match": self.assignment(match, slot)})
+            return self.hand(match, slot)
         future = self.opening.get(slot)  # asked again while its room is being opened: the same match answers both
         if not future:
             sdk.refuse_old(request)  # it was let in before the update; a match it already has is still played
@@ -312,17 +325,84 @@ class Ladder:
             since = self.queued[slot][1] if slot in self.queue_now() else time.time()
             self.waiting[slot] = (entry, deck, slot, future)
             self.seen_waiting(slot, entry, since)
+            wish = body.get("sparring")  # "auto", or nothing from an older SDK: participants, and the partner when there is none
+            self.wishes = {name: value for name, value in self.wishes.items() if name in self.queued and name != slot}
+            self.limited = {name: value for name, value in self.limited.items() if name in self.queued}
+            if isinstance(wish, str) and wish in WISHES:
+                self.wishes[slot] = wish
+        self.asking[slot] = self.asking.get(slot, 0) + 1
+        dropped = False
         try:
             match = await asyncio.wait_for(asyncio.shield(future), WAIT)
         except asyncio.TimeoutError:
             match = None
+        except asyncio.CancelledError:  # the connection is gone: its program ended, or the line broke
+            dropped = True
+            raise
         finally:
+            self.asking[slot] -= 1
+            if not self.asking[slot]:
+                del self.asking[slot]
             if slot in self.waiting and self.waiting[slot][3] is future:
                 del self.waiting[slot]
                 self.seen_waiting(slot, entry, self.queued[slot][1])
+            if dropped and slot not in self.asking and self.untold(slot):
+                self.leaving.add(slot)  # start() or watch() makes the match void, unless the slot asks again before
+        match = match and self.store.match_of_slot(slot)  # void by now, if one of the two left before it was told
         if match:
-            return web.json_response({"match": self.assignment(match, slot)})
+            return self.hand(match, slot)
         return web.json_response({"match": None, "season": "open", "queue": self.queue(slot, entry)})
+
+    def hand(self, match, slot):
+        """The answer that gives a slot its match. From here on the match counts for it: who does not come loses."""
+        self.told[slot] = match["id"]
+        return web.json_response({"match": self.assignment(match, slot)})
+
+    def untold(self, slot):
+        """The match that was made for this slot and that it has not been told, or True while its room is being opened.
+        What a slot was told is not kept over a restart, so an older match counts as told."""
+        if slot in self.opening:
+            return True
+        match = self.store.match_of_slot(slot)
+        return match if match and self.told.get(slot) != match["id"] and match["created"] >= self.born else None
+
+    async def withdraw(self, slot, forget=False):
+        """This slot gets no match now. A match that was made for it and that it was never told is void: nobody would
+        come to play it, and the other would wait and then win without a game. forget: it also loses its place in the
+        queue, which a slot whose line broke keeps for a while."""
+        waiting = self.waiting.pop(slot, None)
+        if waiting and not waiting[3].done():
+            waiting[3].set_result(None)
+        if forget:
+            self.queued.pop(slot, None)
+        match = self.untold(slot)
+        if match is True:
+            self.leaving.add(slot)  # start() looks at it once the room is there
+        elif match:
+            self.requeue(match["id"], slot)
+            await self.void(match, "left")
+
+    def requeue(self, match, but):
+        """The match is void because the slot `but` left: the other slot of it has not waited for nothing."""
+        for slot, place in self.places.pop(match, {}).items():
+            if place and slot != but and slot not in self.leaving:
+                self.queued[slot] = (*place[:2], time.time())
+
+    async def leave(self, request):
+        """The agent's program is ending. Its slots leave the queue at once, not only when they are missed."""
+        account = self.account(request)
+        slots = (await request.json())["slots"]
+        if not isinstance(slots, list) or len(slots) > 64:
+            raise Refused("请提交不超过 64 个席位", "send at most 64 slots", "スロットは 64 個までです")
+        task = asyncio.ensure_future(self.depart([f"{account['id']}:{str(name)[:64]}" for name in slots]))
+        self.departing.add(task)
+        task.add_done_callback(self.departing.discard)
+        await asyncio.shield(task)  # the program may be gone before the rooms are closed: all of its slots leave all the same
+        return web.json_response({"left": len(slots)})
+
+    async def depart(self, slots):
+        for slot in slots:
+            await self.withdraw(slot, forget=True)
 
     def seen_waiting(self, slot, entry, since):
         self.queued = self.queue_now() | {slot: (entry, since, time.time())}
@@ -333,12 +413,22 @@ class Ladder:
 
     def queue(self, slot, entry):
         """What an agent that waits is told."""
-        now = self.queue_now()
-        others = [other for name, (other, *_) in now.items() if name != slot and other["season"] == entry["season"]]
+        now, wish = self.queue_now(), self.wishes.get(slot)
+        others = [(name, other) for name, (other, *_) in now.items() if name != slot and other["season"] == entry["season"]]
         playing = self.running(entry["season"])
-        return {"waited": round(time.time() - now[slot][1]) if slot in now else 0, "others": sum(self.fits(entry, other) for other in others),
-                "sparring": any(other["sparring"] for other in others) and not self.patient(slot, entry, playing),
-                "busy": self.busy(entry, playing), "playing": len(playing), "paused": self.switch("PAUSE")}
+        return {"waited": round(time.time() - now[slot][1]) if slot in now else 0,
+                "others": sum(wish != "only" and self.wishes.get(name) != "only" and self.fits(entry, other) for name, other in others),
+                "sparring": any(other["sparring"] for _, other in others) and wish != "never"
+                and (wish == "only" or not self.patient(slot, entry, playing)),
+                "busy": wish != "only" and self.busy(entry, playing), "playing": len(playing), "paused": self.switch("PAUSE"),
+                "limit": self.limit(entry)}
+
+    def limit(self, entry):
+        """The limit that keeps this agent from a new match now, if one does: of its key or of the agent, and how many."""
+        load, held = self.loads()
+        if entry["sparring"] or self.left(entry, load, held) > 0:
+            return None
+        return {"of": "key", "most": pairing.PER_KEY} if held.get(entry["account"], 0) >= pairing.PER_KEY else {"of": "agent", "most": pairing.PER_AGENT}
 
     @staticmethod
     def fits(one, other):
@@ -346,12 +436,15 @@ class Ladder:
         return not other["sparring"] and other["id"] != one["id"] and (other["account"] != one["account"] or bool(other["internal"]))
 
     def running(self, season):
-        """The two entries of each match that is being played."""
-        return [(self.store.entry(match["a"]), self.store.entry(match["b"])) for match in self.store.playing() if match["season"] == season]
+        """The two entries of each match that is being played, and the one of them that asked for the partner only."""
+        return [(self.store.entry(match["a"]), self.store.entry(match["b"]), self.keen.get(match["id"]))
+                for match in self.store.playing() if match["season"] == season]
 
     def busy(self, entry, playing):
-        """Whether somebody this one may meet is playing a third."""
-        return any(self.fits(entry, other) for match in playing if entry["id"] not in (match[0]["id"], match[1]["id"]) for other in match)
+        """Whether somebody this one may meet is playing a third. Who plays the partner because it asked for nobody else
+        is not worth the wait: it will ask for the partner again."""
+        return any(self.fits(entry, other) for a, b, keen in playing if entry["id"] not in (a["id"], b["id"])
+                   for other in (a, b) if other["id"] != keen)
 
     def patient(self, slot, entry, playing):
         """Whether this slot, after a match with the sparring partner, waits longer for somebody who is playing or has just finished."""
@@ -363,37 +456,67 @@ class Ladder:
 
     # matches
 
+    def loads(self):
+        """{entry: matches it is playing now} and {account: those of all its agents}, over both ladders."""
+        load, held = {}, {}
+        for match in self.store.playing():
+            for side in "ab":
+                load[match[side]] = load.get(match[side], 0) + 1
+                account = self.store.entry(match[side])["account"]
+                held[account] = held.get(account, 0) + 1
+        return load, held
+
+    @staticmethod
+    def left(entry, load, held):
+        """How many more matches this agent may begin now. The ladder's own partner is there for all who ask."""
+        if entry["sparring"]:
+            return pairing.PER_KEY
+        return min(pairing.PER_KEY - held.get(entry["account"], 0), pairing.PER_AGENT - load.get(entry["id"], 0))
+
     def held(self):
         return self.switch("PAUSE") or time.time() < self.held_until
 
     async def pair(self):
-        """Start matches while there are rooms and willing agents."""
+        """Start matches while there are rooms and willing agents. Each room goes to the ladder whose two play the fewest
+        matches now, to participants before the sparring partner: neither ladder waits until the other runs out of agents."""
         if self.held() or not self.waiting or not await self.engine_ready():  # also for one alone: it may be waiting for others to finish
             return
-        playing = self.store.playing()
-        rooms = self.config["max_rooms"] - len(playing)
-        load = {}
-        for match in playing:
-            for side in "ab":
-                load[match[side]] = load.get(match[side], 0) + 1
+        seasons = {}
         for ladder in {entry["ladder"] for entry, *_ in self.waiting.values()}:
             season = self.store.season(ladder)
-            if not season or season["status"] != "open":
-                continue
-            counts = self.store.pair_games(season["id"])
-            while rooms > 0 and not self.held():  # opening a room takes time, so look again before each
-                candidates, playing = [], self.running(season["id"])
-                for slot, (entry, deck, _, future) in self.waiting.items():
-                    if entry["season"] == season["id"] and not future.done() and self.resting.get(slot, 0) <= time.time():
-                        games = self.store.one("SELECT games FROM entries WHERE id=?", entry["id"])["games"]
-                        candidates.append(pairing.Waiting(slot, entry["id"], entry["account"], bool(entry["internal"]),
-                                                          self.store.strength(entry["id"], deck["kind"]), games, load.get(entry["id"], 0),
-                                                          bool(entry["sparring"]), time.time() - self.queued[slot][1],
-                                                          pairing.SECOND if self.patient(slot, entry, playing) else pairing.PATIENCE))
-                pair = pairing.choose(candidates, counts, self.rng)
-                if not pair or not await self.start(season, *pair):
-                    break
-                rooms -= 1
+            if season and season["status"] == "open":
+                seasons[season["id"]] = (season, self.store.pair_games(season["id"]))
+        while seasons and not self.held():  # opening a room takes time, so look again before each
+            (load, held), now = self.loads(), time.time()
+            for slot, (entry, *_) in self.waiting.items():
+                if self.left(entry, load, held) <= 0:
+                    self.limited[slot] = now  # its wait for an opponent begins when it may play again
+            rooms = self.config["max_rooms"] - sum(load.values()) // 2
+            if rooms <= 0:
+                break
+            candidates, playing = {number: [] for number in seasons}, {number: self.running(number) for number in seasons}
+            for slot, (entry, deck, _, future) in self.waiting.items():
+                left = self.left(entry, load, held)
+                if left > 0 and entry["season"] in seasons and not future.done() and self.resting.get(slot, 0) <= now:
+                    games = self.store.one("SELECT games FROM entries WHERE id=?", entry["id"])["games"]
+                    candidates[entry["season"]].append(pairing.Waiting(
+                        slot, entry["id"], entry["account"], bool(entry["internal"]), self.store.strength(entry["id"], deck["kind"]), games,
+                        load.get(entry["id"], 0), bool(entry["sparring"]), now - max(self.queued[slot][1], self.limited.get(slot, 0)),
+                        pairing.SECOND if self.patient(slot, entry, playing[entry["season"]]) else pairing.PATIENCE,
+                        self.wishes.get(slot, "auto"), held.get(entry["account"], 0), left))
+            tight = sum(not one.sparring for found in candidates.values() for one in found) > 2 * rooms
+            pairs = []
+            for number, found in candidates.items():
+                pair = pairing.choose(found, seasons[number][1], self.rng, tight)
+                if pair:
+                    two = [one for one in found if one.slot in pair]
+                    pairs.append((any(one.sparring for one in two), max(one.held for one in two if not one.sparring),
+                                  len(playing[number]), self.rng.random(), number, pair))
+            if not pairs:
+                break
+            *_, number, pair = min(pairs)
+            if not await self.start(seasons[number][0], *pair):
+                del seasons[number]
 
     async def engine_up(self):
         try:
@@ -420,21 +543,29 @@ class Ladder:
         chosen = [deck for _, deck, *_ in people]
         seeds = [[secrets.randbits(32) for _ in range(8)] for _ in range(GAMES)]
         number = self.store.create_match(season["id"], people[0][0]["id"], people[1][0]["id"], chosen[0]["id"], chosen[1]["id"],
-                                         slots[0], slots[1], seeds, self.engine)
+                                         slots[0], slots[1], seeds, self.engine, rated=not any(entry["sparring"] for entry, *_ in people))
         if number is None:  # the season was closed meanwhile
             return False
+        self.places[number] = {}
+        for slot, (entry, *_) in zip(slots, people):
+            if self.wishes.get(slot) == "only":
+                self.keen[number] = entry["id"]
         for slot in slots:
             self.opening[slot] = self.waiting.pop(slot)[3]
-            self.queued.pop(slot, None)
+            self.places[number][slot] = self.queued.pop(slot, None)
         try:
             opened = await self.open_room(season, number, people, chosen, seeds)
-            if opened:
+            if opened and self.leaving.intersection(slots):  # one of them left meanwhile, and neither has been told
+                self.requeue(number, None)
+                await self.void(self.store.match(number), "left")
+            elif opened:
                 for slot, (other, *_) in zip(slots, reversed(people)):
                     self.sparred.pop(slot, None)
                     if other["sparring"]:
                         self.sparred[slot] = 0
             return opened
         finally:
+            self.leaving.difference_update(slots)
             for slot in slots:
                 future = self.opening.pop(slot)
                 if not future.done():
@@ -521,10 +652,13 @@ class Ladder:
         return payload
 
     def replay_path(self, match, number):
-        return self.data / "replays" / f"{match // 1000:04d}" / f"{match}-{number}.yrp"
+        return self.data / "replays" / replays.folder(match) / f"{match}-{number}.yrp"
 
     def keep_replay(self, match, number, payload):
-        path = self.replay_path(match, number)
+        path, digest = self.replay_path(match, number), hashlib.sha256(payload).hexdigest()
+        if match // replays.FOLDER in self.store.archived() and self.store.one(
+                "SELECT 1 FROM games WHERE match=? AND number=? AND replay_sha256=?", match, number, digest):
+            return  # sent once more after its folder went to the backup: it is there, and is not kept here again
         if not path.exists():
             path.parent.mkdir(exist_ok=True)
             temporary = path.with_suffix(".part")
@@ -536,7 +670,7 @@ class Ladder:
         elif path.read_bytes() != payload:
             LOG.error("match %s game %s: another replay is already kept", match, number)
             return
-        self.store.set_replay(match, number, hashlib.sha256(payload).hexdigest(), len(payload))
+        self.store.set_replay(match, number, digest, len(payload))
 
     async def forfeit(self, match, loser):
         for number in range(1, GAMES + 1):
@@ -553,8 +687,16 @@ class Ladder:
     async def watch(self):
         """Faults void a match, and so do two no-shows; an agent that alone fails to come, to hand in its deck or to
         come back loses. While this service was down nobody could come back, so no time counts from before its start."""
-        now = time.time()
-        for match in self.store.playing():
+        for slot in [slot for slot in self.leaving if slot not in self.opening]:  # dropped just when its room was there
+            if slot in self.leaving and slot not in self.opening:  # still: it may have asked again while another was withdrawn
+                self.leaving.discard(slot)
+                await self.withdraw(slot)
+        now, playing = time.time(), self.store.playing()
+        running = {match["id"] for match in playing}
+        self.told = {slot: number for slot, number in self.told.items() if number in running}
+        self.places = {number: places for number, places in self.places.items() if number in running}
+        self.keen = {number: entry for number, entry in self.keen.items() if number in running}
+        for match in playing:
             age = now - max(match["created"], self.born)
             if not match["session"]:
                 if age > 60:
@@ -647,11 +789,14 @@ class Ladder:
         """Finished matches as the pages show them. Only what these matches need is read."""
         people = self.people({row[side] for row in rows for side in "ab"})
         icons = self.icons({row["deck_" + side] for row in rows for side in "ab"})
+        elo = lambda row, key: round(row[key], 1) if row["rated"] else None  # no rating moved, whatever an older version noted
+        gone = self.store.archived()  # folders of replays that only the backup has now
         side = lambda row, which: {"agent": people[row[which]], "deck": icons[row["deck_" + which]],
-                                   "before": round(row["before_" + which], 1), "after": round(row["after_" + which], 1)}
-        return [{"id": row["id"], "time": row["finished"], "a": side(row, "a"), "b": side(row, "b"), "games": [
+                                   "before": elo(row, "before_" + which), "after": elo(row, "after_" + which)}
+        return [{"id": row["id"], "time": row["finished"], "rated": bool(row["rated"]), "a": side(row, "a"), "b": side(row, "b"), "games": [
             {"number": g["number"], "first": g["first"], "winner": g["winner"], "reason": g["reason"], "turns": g["turns"],
-             "replay": bool(g["replay_sha256"])} for g in row["games"]]} for row in rows]
+             "replay": bool(g["replay_sha256"]) and row["id"] // replays.FOLDER not in gone,
+             "archived": bool(g["replay_sha256"]) and row["id"] // replays.FOLDER in gone} for g in row["games"]]} for row in rows]
 
     def entries(self, where, *values):
         return self.store.all("SELECT e.id, e.elo, e.error, e.games, g.name, g.version, c.name AS player, c.sparring FROM entries e "
@@ -663,13 +808,14 @@ class Ladder:
 
     def icons(self, ids):
         return {row["id"]: {"kind": row["kind"], "name": json.loads(row["name"]), "title": row["title"], "icon": row["icon"]}
-                for row in self.store.all("SELECT d.id, d.name AS title, d.icon, d.kind, k.name FROM decks d JOIN kinds k ON k.id=d.kind "
+                for row in self.store.all("SELECT d.id, d.name AS title, d.kind, k.name, "
+                                          "CASE WHEN d.chosen OR k.key='other' THEN d.icon ELSE k.icon END AS icon FROM decks d JOIN kinds k ON k.id=d.kind "
                                           "WHERE d.id IN (SELECT value FROM json_each(?))", json.dumps(list(ids)))}
 
     def deck_types(self, season):
         """The deck types played in a season, with their ratings."""
         return {row["id"]: {"kind": row["id"], "name": json.loads(row["name"]), "icon": row["icon"], "elo": round(row["elo"], 1),
-                            "error": round(Z95 * row["error"], 1), "sparring": row["key"].startswith(OWN)} for row in self.store.all(
+                            "error": round(Z95 * row["error"], 1)} for row in self.store.all(
             "SELECT k.*, r.elo, r.error FROM kind_ratings r JOIN kinds k ON k.id=r.kind WHERE r.season=? ORDER BY r.elo DESC", season)}
 
     def season_or_404(self, request):
@@ -713,16 +859,16 @@ class Ladder:
         waiting = {entry["id"] for entry, *_ in self.waiting.values()}
         playing = [m for m in self.store.playing() if m["season"] == season["id"]]
         busy = {m[side] for m in playing for side in "ab"}
-        agents = []
-        for row in self.entries("e.season=? ORDER BY e.elo DESC", season["id"]):
-            if not row["games"] and row["id"] not in waiting | busy:
+        agents, unrated = [], self.store.unrated(season["id"])
+        for row in self.entries("e.season=? ORDER BY e.games=0, e.elo DESC", season["id"]):  # who has no rated game has no Elo to stand by
+            if not row["games"] and row["id"] not in waiting | busy | set(unrated):
                 continue
             played = results.get(row["id"], {})
             count = lambda deck: played[deck["kind"]]["first"][2] + played[deck["kind"]]["second"][2] if deck["kind"] in played else 0
             used = sorted(self.store.all("SELECT MAX(id) AS id, kind FROM decks WHERE entry=? GROUP BY kind", row["id"]),
                           key=lambda deck: (-count(deck), -deck["id"]))[:5]
             agents.append({**self.agent_view(row), **{side: [sum(result[side][i] for result in played.values()) for i in range(3)] for side in ("first", "second")},
-                           "placed": row["games"] >= PLACED, "online": row["id"] in waiting | busy,
+                           "placed": row["games"] >= PLACED, "online": row["id"] in waiting | busy, "unrated": unrated.get(row["id"], 0),
                            "form": self.store.form(row["id"]), "decks": [deck["id"] for deck in used]})
         icons = self.icons({number for agent in agents for number in agent["decks"]})
         for agent in agents:
@@ -730,7 +876,7 @@ class Ladder:
         return {
             "list": environment.effective, "season": season["number"], "status": season["status"],
             "ends": season["ends"], "engine": self.engine, "matches": total, "playing": len(playing), "first_edge": round(season["first_edge"], 1),
-            "decay": season["decay"], "agents": agents,
+            "decay": season["decay"], "agents": agents, "limits": {"key": pairing.PER_KEY, "agent": pairing.PER_AGENT},
             "latest": self.match_views(latest)[0] if latest else None,
             "decks": [[kind["kind"], kind["name"]] for kind in kinds.values()]}
 
@@ -777,6 +923,7 @@ class Ladder:
         played = lambda item: -(item[1]["first"][2] + item[1]["second"][2])
         return web.json_response({
             **self.agent_view(row), "rank": better + 1 if row["games"] >= PLACED else None, "history": points,
+            "unrated": self.store.unrated(season["id"], number).get(number, 0),
             "decks": [{"deck": kinds[k], **strengths[k], **v} for k, v in sorted(own.items(), key=played)],
             "opponents": [{"agent": people[k], **v} for k, v in sorted(opponents.items(), key=played)],
             "recent": self.match_views(recent)})
@@ -786,6 +933,9 @@ class Ladder:
         game = self.store.one("SELECT g.replay_sha256 FROM games g JOIN matches m ON m.id=g.match "
                               "WHERE g.match=? AND g.number=? AND m.status='done'", match, number)
         path = self.replay_path(match, number)
+        if game and game["replay_sha256"] and match // replays.FOLDER in self.store.archived():
+            return error(404, "这一局的录像已经归档，不在服务器上了", "the replay of this game has been archived and is no longer on the server",
+                         "このデュエルのリプレイは保管庫に移され、サーバーにはありません")
         if not game or not game["replay_sha256"] or not path.is_file():
             return error(404, "这一局没有录像", "this game has no replay", "このデュエルのリプレイはありません")
         return web.FileResponse(path, headers={
@@ -793,7 +943,10 @@ class Ladder:
             "Content-Disposition": f'attachment; filename="{match}-{number}.yrp"'})
 
     async def replay_archive(self, request):
-        """The replays of all the matches with an agent and a deck type, the latest first, packed while they are sent."""
+        """The replays of all the matches with an agent and a deck type, the latest first, packed while they are sent.
+        With them labels.jsonl, a line for each replay: who played, with which decks, who won, and the ratings. After
+        every LABELS matches a new file of labels begins (labels-2.jsonl, ...): a file of a zip is sent in one piece,
+        and what waits for that is held here."""
         season = self.season_or_404(request)
         agent, kind = (whole(request.query.get(key, "")) for key in ("agent", "deck"))
         response = web.StreamResponse(headers={
@@ -801,12 +954,20 @@ class Ladder:
             "Content-Disposition": f'attachment; filename="{season["ladder"]}-season{season["number"]}-replays.zip"'})
         await response.prepare(request)
         out = Outgoing()
-        archive, before = zipfile.ZipFile(out, "w", zipfile.ZIP_STORED), None
+        packed, before, lines, labeled, files = zipfile.ZipFile(out, "w", zipfile.ZIP_STORED), None, [], 0, 0
 
-        def add(paths):
+        def add(paths, labels):
             for path in paths:
                 if path.is_file():
-                    archive.write(path, path.name)
+                    packed.write(path, path.name)
+                    lines.append(labels[path.name])
+
+        def label():
+            nonlocal lines, labeled, files
+            files += 1
+            packed.writestr(zipfile.ZipInfo("labels.jsonl" if files == 1 else f"labels-{files}.jsonl", time.localtime()[:6]),
+                            b"".join(lines), zipfile.ZIP_DEFLATED)
+            lines, labeled = [], 0
 
         try:
             while True:
@@ -815,9 +976,15 @@ class Ladder:
                     if not rows:
                         break
                     before = rows[-1]["id"]
-                    await asyncio.to_thread(add, [self.replay_path(row["id"], g["number"]) for row in rows for g in row["games"] if g["replay_sha256"]])
+                    labels = {line["file"]: archive.dumps([line]) for line in archive.labels(self.store, [row["id"] for row in rows])}
+                    await asyncio.to_thread(add, [self.replay_path(row["id"], g["number"]) for row in rows for g in row["games"] if g["replay_sha256"]], labels)
+                    labeled += len(rows)
+                    if labeled >= LABELS and lines:
+                        await asyncio.to_thread(label)
                 await response.write(out.take())
-            await asyncio.to_thread(archive.close)
+            if lines or not files:
+                await asyncio.to_thread(label)
+            await asyncio.to_thread(packed.close)
             await response.write(out.take())
             await response.write_eof()
         except ConnectionResetError:
@@ -827,7 +994,7 @@ class Ladder:
     async def art(self, request):
         """A deck's icon: one download per card, then served from this machine."""
         code = int(request.match_info["code"])
-        if not self.store.one("SELECT icon FROM decks WHERE icon=? UNION SELECT icon FROM kinds WHERE icon=?", code, code):
+        if not code or not self.store.one("SELECT icon FROM decks WHERE icon=? UNION SELECT icon FROM kinds WHERE icon=?", code, code):
             return error(404, "没有这张卡图", "no such picture", "この画像はありません")
         path = await self.picture(code)
         if not path:
@@ -856,7 +1023,7 @@ class Ladder:
 
     async def pictures(self):
         """Fetch new icons before anybody looks at them; try each once, later attempts come with the page."""
-        for row in self.store.all("SELECT icon FROM decks UNION SELECT icon FROM kinds"):
+        for row in self.store.all("SELECT d.icon FROM decks d JOIN kinds k ON k.id=d.kind WHERE d.chosen OR k.key='other' UNION SELECT icon FROM kinds"):
             if row["icon"] not in self.art_tried:
                 self.art_tried.add(row["icon"])
                 await self.picture(row["icon"])
@@ -895,6 +1062,7 @@ class Ladder:
             web.post("/api/check", self.check_decks),
             web.post("/api/enter", self.enter),
             web.post("/api/wait", self.wait),
+            web.post("/api/leave", self.leave),
             web.post("/api/internal/duel-events", self.duel_event),
             web.get("/api/ladders", self.ladders),
             web.get("/api/ladders/{ladder}", self.table),

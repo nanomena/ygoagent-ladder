@@ -100,6 +100,42 @@ def test_no_match_is_waited_for_when_the_duel_port_is_out_of_reach(tmp_path, mon
         partner.seat(args, None, legal, reach, "md", 0)
 
 
+def test_a_slot_pauses_after_whatever_went_wrong_in_a_match(tmp_path, monkeypatch):
+    class Away(BaseException):
+        """Ends the slot, which runs for ever."""
+
+    class Ladder:
+        def __init__(self, *_told):
+            pass
+
+        def enter(self, *told):
+            return {"entry": 1}
+
+        def wait(self, *told):
+            return {"match": {"id": 3}}
+
+    slept = []
+
+    def sleep(seconds):
+        slept.append(seconds)
+        if len(slept) == 2:
+            raise Away
+
+    def broken(*_text, **_how):
+        raise BrokenPipeError
+
+    (tmp_path / "key").write_text("key")
+    monkeypatch.setattr(partner, "Lobby", Ladder)
+    monkeypatch.setattr(partner, "play", lambda *_told: 1 / 0)
+    monkeypatch.setattr(partner, "print", broken, raising=False)  # nor does a log that cannot be written end the slot
+    monkeypatch.setattr(partner.time, "sleep", sleep)
+    args = SimpleNamespace(server="", key_file=tmp_path / "key")
+    legal, room = SimpleNamespace(of=lambda lobby, ladder: [{"name": "Burn"}]), SimpleNamespace(reach=lambda lobby: None)
+    with pytest.raises(Away):
+        partner.seat(args, None, legal, room, "md", 0)
+    assert slept == [60, 120]  # as for a WindBot that does not run: the opponent must not win match after match
+
+
 def test_the_decks_are_asked_once_for_all_slots(tmp_path, monkeypatch):
     asked = []
     monkeypatch.setattr(partner, "playable", lambda lobby, ladder, folder: asked.append((ladder, folder)) or [ladder])

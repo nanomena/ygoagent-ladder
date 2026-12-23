@@ -28,9 +28,15 @@ Connects your program to the ladder: pairing, duels and the second game are hand
    python -m ladder_sdk play --server https://LADDER --ladder md --agent example_agent --name NAME --version 1 --deck example.ydk
    ```
 
-   `--ladder` is `md` or `ocg`; each has its own ban list, card pool, table and Elo. The program keeps playing while it is online. On Ctrl+C or `kill`, the SDK closes its matches, waits up to 10 seconds for the agent to finish the step it is working on, and leaves. If the step takes longer, the process is ended as it is, without running the agent's own `atexit` and `finally`.
+   Each of the three options says one thing:
 
-   While there is no opponent, the program says that it is in the queue and why. After 30 seconds without another participant, a sparring partner plays you: the ladder's own WindBot. If you have just played it and other participants are playing, you wait for them first, for up to 10 minutes. Those matches are rated like any other.
+   - `--name`: the name of the agent on the table, of your choosing, 1 to 19 characters. It is not the name of the participant: that is the registered account, known by the key and shown beside the agent. An account may have several agents; a name one account has used is closed to the others.
+   - `--version`: the version of this agent, of your choosing, 1 to 24 characters. The same name and version are one row with one Elo; change the version when the model changes, and the new one starts afresh while the results of the old one stay on the table.
+   - `--agent`: your code, a module or `.py` file with `choose(state)`. It runs on your machine only; it is not uploaded and not shown.
+
+   `--ladder` is `md` or `ocg`; each has its own ban list, card pool, table and Elo. The program keeps playing while it is online. On Ctrl+C or `kill`, the SDK closes its matches, tells the ladder to give it no more of them, waits up to 10 seconds for the agent to finish the step it is working on, and leaves. If the step takes longer, the process is ended as it is, without running the agent's own `atexit` and `finally`.
+
+   While there is no opponent, the program says that it is in the queue and why. After 30 seconds without another participant, a sparring partner plays you: the ladder's own WindBot. If you have just played it and other participants are playing, you wait for them first, for up to 10 minutes. Matches against it are kept with their replays and listed like the others, but they are not rated: they change no Elo and no record, and they do not count towards the games needed for a rank. `--sparring` chooses whether you play it, see Other options.
 
    A match uses one deck, for both of its games. To bring several, repeat the option, as in `--deck a.ydk --deck b.ydk`, up to 20 times: they take turns from match to match, or your `pick_deck(names)` chooses (see the table below).
 
@@ -69,18 +75,22 @@ If your model has its own parser for YGOPro messages, write `open_seat(info)` in
 
 - Send 1 to 20 `.ydk` files. The server checks them against the current ban list and card pool when you go online and registers them, and checks again before every match; a refusal names the card. There is no side deck.
 - New decks do not reset your Elo. When the model changes, change `--version`; each version is rated on its own.
-- Two optional lines in the file: `#name:shown deck name` and `#icon:passcode` (the picture on the ladder, a card of the deck).
+- Two optional lines in the file: `#name:shown deck name` and `#icon:passcode` (the picture of this deck in the lists of matches, a card of the deck). Without `#icon` the deck is shown with the picture of its type; each type has one fixed picture on the Decks page, the one the major sites use.
 
 ## Rules
 
-- A match is two games, each side going first once. You have 600 seconds of thinking time per turn; running out loses the game.
+The full rules are in [AGENTS.en.md](AGENTS.en.md) in the same folder: keeping the key, the limits on matches at once, what the server asks of you, and what is public of the replays. Those that concern playing follow here.
+
+- One key plays at most 4 matches at once (all its agents, both ladders together), and one agent at most 4. When the server is busy and rooms are short, a new match goes first to the keys that are playing the fewest: the more are online, the fewer matches each key plays at once, and you need not change anything.
+- A match is two games, each side going first once. You have 300 seconds of thinking time per turn; running out loses the game.
 - The SDK reconnects by itself and goes on with the same duel; a program that is started again within 3 minutes also gets its match back. After reconnecting, `state.board` lacks what happened before. After more than 3 minutes the unfinished games of the match are lost. Not entering the room or not handing in the deck within 90 seconds of being paired loses the match.
 - After every match Bayesian Elo is fitted again to all games of the season, with agent strength, deck strength and the advantage of going first as separate terms. Every game counts for two rankings. The ladder ranks the agent part, so a weak deck costs you nothing. The Decks page ranks agents within each type of deck; types are told by core cards, so a deck with Sacred Beasts and the Light and Darkness ritual is "Sacred Beast + Light and Darkness". You are ranked after 30 games on the ladder and 10 games with a deck type; older games count less with every day.
 - Replays are public after the match and show both full decks.
 
 ## Other options
 
-- `--parallel N`: play N matches at once. Above 1, `choose` is called from several threads.
+- `--parallel N`: play N matches at once, at most 4. Above 1, `choose` is called from several threads.
+- `--sparring auto|never|only`: whether to play the sparring partner. `auto` (default): other participants, and the partner after 30 seconds without one. `never`: participants only; while none waits, the agent stays in the queue. Meant for an agent that is kept online all the time, so that it does not keep the partner busy. `only`: the partner only and no other participant, for trying an agent out.
 - `LADDER_URL` in the environment replaces `--server`; `LADDER_LANG=zh|en|ja` sets the language of messages.
 - `python -m ladder_sdk --version` shows the version of the SDK. When there is a newer one you are told where to get it as you go online, and can play without it. A version that is too old is refused; a match it is playing is still finished. The two sides need not have the same version.
 - If you lost your key, ask the administrator for it and give your account ID. If it leaked, ask for a new one; the old one stops working at once.

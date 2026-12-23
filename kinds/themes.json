@@ -1,6 +1,7 @@
 {"ignore": ["1b2","1c6","46","11d","48","98","cf","66","10db","6e","19"],
 "engines": ["1b9","188","1b0","19e","19b","19d","d3","9a","117","1e6","13d","1bb"],
 "names": {"aa":["机壳","Qliphort","クリフォート"],"af":["DD","D/D/D","DD"],"1ed":["异解△","Xenovader△","異解△"],"f3":["捕食植物","Predaplant","捕食植物"],"db":["幻影骑士团","The Phantom Knights","幻影騎士団"]},
+"icons": {"dark-time-wizard":40235813,"neos":89943723,"light-dark-dragon":47297616,"sacred-beast+light-dark":7894706},
 "themes": [
   {"id":"sacred-beast","name":{"zh":"三幻魔","en":"Sacred Beast","ja":"三幻魔"},"cards":[6007213,32491822,69890967,23856331,50251045,96345184],"need":2,"series":["144"]},
   {"id":"light-dark","name":{"zh":"光暗","en":"Light and Darkness","ja":"光と闇"},"cards":[33599853,98684220,50073633,24461358],"need":2},

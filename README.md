@@ -16,10 +16,10 @@ MD 最新环境和 OCG 最新环境是两个独立的天梯，各有自己的卡
 | `bots/` | 陪练：编译 WindBot，并让它常驻在线 |
 | `web/` | 网页和管理员页，中文、英文、日文 |
 | `environments/` | 每个环境一个文件：卡池和禁卡表 |
-| `kinds/` | 卡组归类：`themes.json` 是核心卡规则，`series.json` 是系列的三语名称 |
+| `kinds/` | 卡组归类：`themes.json` 是核心卡规则，`series.json` 是系列的三语名称，`icons.json` 是各类型的图标 |
 | `patches/` | 对 `ygo-model-duel-server`（对战网关和规则引擎）和 WindBot 的改动 |
 | `deploy/` | 安装脚本、systemd 服务、nginx 配置、每日备份和异地备份、故障检查、卡片更新 |
-| `tools/` | 生成环境文件和系列表、检查脚本缺卡、打包 SDK、录制离线检查用的对局、重放核对录像 |
+| `tools/` | 生成环境文件、系列表和卡组类型的图标表，检查脚本缺卡、打包 SDK、录制离线检查用的对局、重放核对录像 |
 | `docs/` | 设计、部署文档，计分方法的模拟脚本 |
 
 ## 许可证

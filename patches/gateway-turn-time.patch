@@ -1,0 +1,15 @@
+diff --git a/pvp/server.py b/pvp/server.py
+--- a/pvp/server.py
++++ b/pvp/server.py
+@@ -58,7 +58,10 @@
+ RECONNECT_GRACE_SECONDS = 3 * 60
+ PLAYER_STALL_WARNING_SECONDS = 2 * 60
+ SERIES_LEAVE_GUARD_SECONDS = 10
+-TOURNAMENT_TIME_LIMIT_SECONDS = 10 * 60
++# The thinking time a player has in a turn; the room takes 1 to 999 seconds.
++TOURNAMENT_TIME_LIMIT_SECONDS = int(os.environ.get("PVP_TIME_LIMIT_SECONDS", 10 * 60))
++if not 1 <= TOURNAMENT_TIME_LIMIT_SECONDS <= 999:
++    raise SystemExit("PVP_TIME_LIMIT_SECONDS must be 1 to 999")
+ ACTIVE_SESSION_STATUSES = {"waiting", "connecting", "ready", "dueling"}
+ 
+ 

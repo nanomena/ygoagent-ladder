@@ -1,6 +1,7 @@
 from dataclasses import replace
 import json
 from pathlib import Path
+import re
 import sqlite3
 import struct
 import subprocess
@@ -46,7 +47,7 @@ LEGAL = [c for c in range(4, 18) for _ in range(3)][:40]
 def test_legal_deck_and_icon(cards, environment):
     legal = deck(LEGAL, [200])
     assert decks.check(legal, environment, cards) == []
-    assert decks.representative(legal, cards) == 17  # strongest of the most common series, not the fusion
+    assert decks.representative(legal, cards) == 17  # strongest of the most common series, not the fusion: for a deck without a type
 
 
 @pytest.mark.parametrize("change, word", [
@@ -140,6 +141,64 @@ def test_kinds_of_series(cards, tmp_path):
     assert classify(changed, *[21] * 9, 5) == "Late"
 
 
+def test_a_type_is_shown_with_one_card_whichever_deck_comes(cards, tmp_path):
+    name = lambda text: {"zh": text, "en": text, "ja": text}
+    cards[40] = replace(cards[10], code=40, base=40, series=(0x1009, 9))  # of a part of series 9
+    cards[41] = replace(cards[10], code=41, base=41, series=(11,))
+    cards[42] = replace(cards[10], code=42, base=42, series=(11,), type=decks.MONSTER | decks.TOKEN, attack=9999)  # no card of a deck
+    (tmp_path / "series.json").write_text(json.dumps({code: [text] * 3 for code, text in (("7", "Seven"), ("9", "Nine"), ("1009", "Part"), ("b", "Eleven"))}))
+    (tmp_path / "icons.json").write_text(json.dumps({  # as tools/build_icons.py leaves it; 404 and 999 are cards that the database does not have
+        "themes": {"ritual": 9, "beasts": 999}, "series": {"9": 200, "b": 404}, "names": {"ritualbeasts": 30, "plainrituals": 29}}))
+
+    def rules(**more):
+        (tmp_path / "themes.json").write_text(json.dumps({"themes": [
+            {"id": "beasts", "name": name("Beasts"), "cards": [5, 6, 101], "need": 2, "series": ["7"]},
+            {"id": "ritual", "name": name("Ritual"), "cards": [8, 9], "need": 1},
+            {"id": "plain", "name": name("Plain"), "series": ["b"], "copies": 3}], **more}))
+        return kinds.Kinds(tmp_path / "themes.json", tmp_path / "changed.json", tmp_path / "series.json", cards)
+
+    plain = rules()
+    icon = lambda rules, *main: rules.classify(deck(main))[2]
+    assert icon(plain, 5, 6, 10) == icon(plain, 6, 101, 12) == 5  # the first core card, whichever of them the deck holds
+    assert icon(plain, 8) == 9  # the card of the deck type of this name elsewhere
+    assert icon(plain, 5, 6, 8) == 30  # and of the two together, in whichever order they are named there
+    assert icon(plain, 8, *[41] * 3) == 29 and icon(plain, 5, 6, *[41] * 3) == 41  # "Plain Rituals" there; else the card of the last theme
+    assert icon(plain, *[10] * 3, *[11] * 3) == icon(plain, *[1] * 3, *[2] * 3) == 30  # a series: its strongest monster, not the deck's
+    assert plain.classify(deck([40] * 5))[0] == "1009" and icon(plain, *[40] * 5) == 200  # a part of a series: the card of the whole
+    assert icon(plain, *[41] * 5) == 41  # the card named for it is not in the database
+    assert plain.classify(deck([200]))[::2] == ("other", kinds.OTHER)
+    before, partner = plain.fingerprint(), (plain.of(deck([8]), "Burn", "Bot"), plain.of(deck([8]), "Renamed", "Bot", "sparring:bot burn"))
+    # a deck of a sparring partner is a type of its own, shown with the card of the type it would have
+    assert partner == (("sparring:bot burn", name("Bot Burn"), 9), ("sparring:bot burn", None, 9))
+    own = rules(icons={"beasts": 6, "beasts+ritual": 8, "7": 12, "other": 3, "plain": 404})
+    assert own.fingerprint() != before
+    assert [icon(own, 5, 6, 10), icon(own, 5, 6, 8), icon(own, *[10] * 6), icon(own, 200), icon(own, *[41] * 5)] == [6, 8, 12, 3, 41]
+    assert own.of(deck([200, 4]), "Odd", "Bot")[2] == 200  # a partner's deck without a type: a card of its own, not the one of all such decks
+    loose = rules(icons={"ritual + beasts": 8, "07": 12, "B": 7})  # keys as a type's key writes them: themes in order, series without zeros
+    assert [icon(loose, 5, 6, 8), icon(loose, *[10] * 6), icon(loose, *[41] * 5)] == [8, 12, 41]  # Plain is a theme: the series' card is not its own
+    # no theme, no number, no series that has a name; no key of a type; no card
+    for wrong in ({"nothing": 8}, {"beasts+zz": 8}, {"c": 8}, {"other+7": 8}, {"beasts+beasts": 8}, {"beasts": None}, {"beasts": [8]}, {"beasts": "x"}, {"beasts": True}, [8]):
+        loaded = rules(icons=wrong, ignore=["9"])
+        assert icon(loaded, 5, 6, 10) == 5 and loaded.ignore == {9}  # at the start such a line is left out, and the rest of the file is used
+        with pytest.raises(decks.Refused) as told:
+            rules().change(json.dumps({"themes": [{"id": "beasts", "name": name("Beasts"), "cards": [5, 6], "need": 2}], "icons": wrong}))
+        assert "icons" in told.value.text["en"] and "invalid literal" not in told.value.text["en"]  # says which line, not how it was read
+    assert icon(rules(icons={"beasts": "6"}), 5, 6, 10) == 6  # a card as text is the card
+    with pytest.raises(decks.Refused):  # an administrator is told of a card that does not exist
+        own.change(json.dumps({"themes": [{"id": "beasts", "name": name("Beasts"), "cards": [5, 6], "need": 2}], "icons": {"beasts": 404}}))
+    (tmp_path / "icons.json").write_text(json.dumps({"themes": {"ritual": 8}}))
+    assert rules().fingerprint() != before and icon(rules(), 8) == 8  # other cards: the decks are sorted again
+    (tmp_path / "icons.json").write_text("not json")
+    assert icon(rules(), 8) == 8 and icon(rules(), 5, 6, 10) == 5  # the rules alone: the first core cards
+    (tmp_path / "changed.json").unlink(missing_ok=True)
+    for never in ({"id": "odd", "name": name("Odd"), "need": -1},  # a theme that nothing could ever show
+                  {"id": "odd", "name": name("Odd"), "cards": [5], "need": -1, "series": ["7"], "copies": 3},  # and ones that every deck would be
+                  {"id": "odd", "name": name("Odd"), "cards": [5], "need": 1, "series": ["7"], "copies": -1},
+                  {"id": "other", "name": name("Odd"), "cards": [5], "need": 1}):  # the key of the decks without a type
+        with pytest.raises(decks.Refused):
+            plain.change(json.dumps({"themes": [never]}))
+
+
 def test_a_database_without_a_card_of_the_rules_does_not_stop_the_service(cards, tmp_path):
     name = {"zh": "x", "en": "Beasts", "ja": "x"}
     text = json.dumps({"themes": [{"id": "beasts", "name": name, "cards": [404, 5], "need": 1}]})
@@ -153,6 +212,14 @@ def test_a_database_without_a_card_of_the_rules_does_not_stop_the_service(cards,
     assert not changed.exists()
     changed.write_text("not json")
     assert load().classify(deck([5]))[0] == "beasts"
+    changed.write_bytes(b'{"themes": [\xff]}')  # written by hand, and no UTF-8
+    assert load().classify(deck([5]))[0] == "beasts" and load().fingerprint() == load().fingerprint()
+    changed.unlink()
+    rules = load()
+    for never in ('{"themes": [], "note": "\ud800"}', '{"themes": ' + "[" * 200000 + "]" * 200000 + "}"):  # cannot be written; nested too deep to read
+        with pytest.raises(decks.Refused):
+            rules.change(never)
+        assert not changed.exists() and rules.classify(deck([5]))[0] == "beasts"  # and the rules in use stay
     assert decks.representative(deck([404, 405]), cards) == 404
 
 
@@ -167,6 +234,16 @@ def test_replay_decks():
             replays.decks(bad)
 
 
+def test_the_thinking_time_is_the_same_wherever_it_is_written():
+    root = Path(__file__).resolve().parents[1]
+    seconds = re.search(r"^Environment=PVP_TIME_LIMIT_SECONDS=(\d+)$", (root / "deploy/agent-ladder-gateway.service").read_text(), re.M).group(1)
+    assert 1 <= int(seconds) <= 999  # what a room of the engine takes
+    for name, words in (("docs/design.md", f"每回合思考时间共 {seconds} 秒"), ("ladder_sdk/README.md", f"每回合思考时间共 {seconds} 秒"),
+                        ("ladder_sdk/README.en.md", f"{seconds} seconds of thinking time per turn"), ("ladder_sdk/README.ja.md", f"1 ターン {seconds} 秒")):
+        assert words in (root / name).read_text(encoding="utf-8"), name
+    assert "PVP_TIME_LIMIT_SECONDS" in (root / "patches/gateway-turn-time.patch").read_text()
+
+
 def test_pairing():
     import random
     rng = random.Random(0)
@@ -178,6 +255,20 @@ def test_pairing():
     patient = pairing.Waiting("late", 1, 1, False, 1500, 5, waited=pairing.PATIENCE, patience=pairing.SECOND)
     assert pairing.choose([patient, spar], {}, rng) is None
     assert pairing.choose([late, spar], {}, rng) == ("late", "spar") and pairing.choose([spar, spar], {}, rng) is None
+    alone = pairing.Waiting("alone", 1, 1, False, 1500, 5, waited=10 * pairing.SECOND, wish="never")  # it asked for participants only
+    assert pairing.choose([alone, spar], {}, rng) is None and set(pairing.choose([alone, spar, w("y", 2, 2)], {}, rng)) == {"alone", "y"}
+    # when rooms are short, the accounts that play the fewest matches come first, on both sides of a match
+    light, heavy, middle = (pairing.Waiting(name, entry, entry, False, 1500, games, held=held) for name, entry, games, held in (
+        ("light", 11, 50, 0), ("heavy", 12, 0, 3), ("middle", 13, 10, 1)))
+    assert all(set(pairing.choose([heavy, middle, light], {}, rng, tight=True)) == {"light", "middle"} for _ in range(20))
+    assert any("heavy" in pairing.choose([heavy, middle, light], {}, rng) for _ in range(20))  # with rooms for all, the fewest games as before
+    twins = [pairing.Waiting(name, entry, 20, True, 1500, 0, left=left) for name, entry, left in (("one", 21, 1), ("two", 22, 1))]
+    assert pairing.choose(twins, {}, rng) is None  # two agents of one account: the match would be one more than it may play
+    assert set(pairing.choose([pairing.Waiting(w.slot, w.entry, 20, True, 1500, 0, left=2) for w in twins], {}, rng)) == {"one", "two"}
+    keen = pairing.Waiting("keen", 3, 3, False, 1500, 0, wish="only")  # it asked for the partner only, and need not wait for it
+    assert pairing.choose([keen, spar], {}, rng) == ("keen", "spar") and pairing.choose([keen, w("y", 2, 2)], {}, rng) is None
+    assert pairing.choose([keen, alone], {}, rng) is None and set(pairing.choose([keen, w("x", 1, 1), w("y", 2, 2), spar], {}, rng)) == {"x", "y"}
+    assert {pairing.choose([keen, late, spar], {}, rng) for _ in range(20)} == {("late", "spar")}  # who found nobody comes before it
     assert {frozenset(pairing.choose([late, spar, w("y", 2, 2)], {}, rng)) for _ in range(50)} == {frozenset(("late", "y"))}
     assert pairing.choose([], {}, rng) is None
     assert pairing.choose([w("x", 1, 1), w("y", 1, 1)], {}, rng) is None  # the same agent twice

@@ -8,6 +8,7 @@ WorkingDirectory=/opt/agent-ladder/gateway
 EnvironmentFile=/etc/agent-ladder/keys.env
 Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 Environment=PVP_REPLAY_BUILDER=/opt/agent-ladder/gateway/tools/build_partial_series_replay.py
+Environment=PVP_TIME_LIMIT_SECONDS=300
 ExecStart=/opt/agent-ladder/venv/bin/python -m pvp.server --data-dir /var/lib/agent-ladder/gateway --http-host 127.0.0.1 --http-port 8790 --tcp-host 0.0.0.0 --tcp-port 6009 --engine-host 127.0.0.1 --engine-port 7711 --room-registry-dir /var/lib/agent-ladder/gateway/provisioning --tournament-url http://127.0.0.1:8080
 LimitNOFILE=8192
 Restart=always

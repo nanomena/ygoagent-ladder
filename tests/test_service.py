@@ -166,6 +166,7 @@ def test_a_match_from_pairing_to_the_page(world):
         assert one["id"] == two["id"] and one["code"] != two["code"] and one["goes_first"] != two["goes_first"]
         assert (await t.wait(a))["match"]["code"] == one["code"]  # a restarted agent gets its match back
         room = t.gateway.sessions["s1"]["body"]
+        assert "time_limit" not in room  # the thinking time of a turn is the gateway's own setting, see deploy/agent-ladder-gateway.service
         assert room["seat_plan"] == {"a": 0, "b": 1} and room["continuous_series"] and len(room["decks"]["a"]["main"]) == 42
         reply = await (await t.event(one["id"], 1, "a", GOOD)).json()
         assert reply["next_game"]["seat_plan"] == {"b": 0, "a": 1} and reply["next_game"]["game_number"] == 2
@@ -237,6 +238,95 @@ def test_a_slot_that_asks_again_while_its_room_opens_gets_the_same_match(world):
         one, two, again, other = [answer["match"] for answer in await asyncio.gather(*asked)]
         assert one["id"] == two["id"] == again["id"] and one["code"] == again["code"] and other is None
         assert len(t.store.playing()) == 1 and not t.ladder.opening
+    scenario(world, body)
+
+
+def test_a_slot_that_left_gets_no_match(world):
+    async def body(t):
+        a, b, c = [await t.agent(name) for name in "ABC"]
+        matches = lambda: [(row["status"], row["void_reason"]) for row in t.store.all("SELECT status, void_reason FROM matches ORDER BY id")]
+
+        def leave(agent):
+            return t.post("/api/leave", {"slots": ["s", "never seen"]}, agent["key"])
+
+        t.ladder.set_switch("PAUSE", True)
+        asked = [asyncio.create_task(t.wait(p)) for p in (a, b)]
+        await until(lambda: len(t.ladder.waiting) == 2)
+        assert await leave(a) == {"left": 2}  # its program is ending: out of the queue at once; B's slot of the same name stays
+        assert len(t.ladder.waiting) == len(t.ladder.queue_now()) == 1 and (await asked[0])["match"] is None
+        t.gateway.slow.clear()
+        asked[0] = asyncio.create_task(t.wait(a))
+        await until(lambda: len(t.ladder.waiting) == 2)
+        t.ladder.set_switch("PAUSE", False)
+        await until(lambda: t.store.playing())
+        await leave(a)  # while their room is being opened: neither knows of the match yet, so there is none
+        t.gateway.slow.set()
+        assert [answer["match"] for answer in await asyncio.gather(*asked)] == [None, None]
+        assert matches() == [("void", "left")] and t.gateway.closed == ["s1"] and not t.ladder.leaving and not t.ladder.opening
+        assert len(t.ladder.queue_now()) == 1  # B has not waited for nothing
+        t.ladder.set_switch("PAUSE", True)
+        gone = asyncio.create_task(t.wait(c))
+        await until(lambda: t.ladder.waiting)
+        gone.cancel()  # a program that ended without a word: its request is dropped, long before it would run out
+        await until(lambda: not t.ladder.waiting)
+        assert not t.ladder.leaving
+        for back, outcome in ((False, ("void", "left")), (True, ("playing", None))):
+            t.ladder.set_switch("PAUSE", True)
+            t.gateway.slow.clear()
+            asked = [asyncio.create_task(t.wait(p)) for p in (b, c)]
+            await until(lambda: len(t.ladder.waiting) == 2)
+            t.ladder.set_switch("PAUSE", False)
+            await until(lambda: len(matches()) == 2 + back)
+            asked[1].cancel()  # dropped while their room is being opened
+            await until(lambda: t.ladder.leaving)
+            if back:  # the line had only broken, and it asks again before the room is there: the match is played
+                asked[1] = asyncio.create_task(t.wait(c))
+                await until(lambda: not t.ladder.leaving)
+            t.gateway.slow.set()
+            answers = [answer["match"] for answer in await asyncio.gather(*asked[:1 + back])]
+            assert matches()[1 + back] == outcome and [bool(answer) for answer in answers] == [back] * (1 + back)
+        row = t.store.match(answers[1]["id"])
+        slot = row["slot_a"] if row["a"] == c["entry"] else row["slot_b"]
+        assert t.ladder.told[slot] == row["id"]
+        await leave(c)  # it was told: the match stands, and who does not come loses it
+        await t.ladder.watch()
+        assert matches()[2] == ("playing", None) and (await t.wait(b))["match"]["id"] == answers[0]["id"]
+        del t.ladder.told[slot]
+        t.ladder.leaving.add(slot)  # dropped in the moment between the room and the answer
+        assert not any(entry["id"] == b["entry"] for entry, *_ in t.ladder.queue_now().values())
+        await t.ladder.watch()
+        assert matches()[2] == ("void", "left") and not t.ladder.leaving
+        assert any(entry["id"] == b["entry"] for entry, *_ in t.ladder.queue_now().values())  # B was told, and has not waited for nothing
+        t.ladder.leaving.update(("one slot", "another slot"))  # two that were dropped at once
+        seen, withdraw = [], t.ladder.withdraw
+
+        async def withdraw_one(name, forget=False):
+            seen.append(name)
+            t.ladder.leaving.clear()  # the second asks again while the first is withdrawn, as wait() notes for a slot that is here
+        t.ladder.withdraw = withdraw_one
+        await t.ladder.watch()
+        assert len(seen) == 1
+        t.ladder.withdraw = withdraw
+        # a program that is gone before its request to leave is through: all of its slots leave all the same
+        t.ladder.set_switch("PAUSE", True)
+        asked = [asyncio.create_task(t.post("/api/wait", {"entry": a["entry"], "slot": name, "deck": a["deck"]}, a["key"])) for name in ("s", "s2")]
+        await until(lambda: len(t.ladder.waiting) == 2)
+        held = asyncio.Event()
+
+        async def depart_slowly(slots, depart=t.ladder.depart):
+            await held.wait()
+            await depart(slots)
+        t.ladder.depart = depart_slowly
+        going = asyncio.create_task(t.post("/api/leave", {"slots": ["s", "s2"]}, a["key"]))
+        await until(lambda: t.ladder.departing)
+        going.cancel()
+        await asyncio.sleep(0.2)
+        held.set()
+        await until(lambda: not t.ladder.waiting and not t.ladder.departing)
+        assert [answer["match"] for answer in await asyncio.gather(*asked)] == [None, None]
+        t.ladder.set_switch("PAUSE", False)
+        await t.post("/api/leave", {"slots": "s"}, a["key"], status=400)
+        await t.post("/api/leave", {"slots": ["s"]}, "no key", status=401)
     scenario(world, body)
 
 
@@ -374,7 +464,9 @@ def test_each_deck_of_a_sparring_partner_is_a_type_of_its_own(world, monkeypatch
         for number in (1, 2):
             await t.event(match["id"], number, "a")
         board = await t.get("/api/ladders/md/decks")
-        assert {kind["name"]["zh"]: kind["sparring"] for kind in board["decks"]} == {"Bot Burn": True, "一": False} and len(board["ranks"]) == 2
+        assert board["decks"] == [] and board["ranks"] == []  # the match is not rated, so neither type has a strength
+        shown = (await t.get("/api/ladders/md/matches"))["matches"][0]
+        assert {shown[side]["deck"]["name"]["en"] for side in "ab"} == {"Bot Burn", "One"}  # the match says which deck it was
         assert (await t.post("/api/check", {"ladder": "md", "decks": lists[:1]}))["decks"][0]["kind"]["en"] == "One"  # what anybody is told
         t.ladder.sort_decks()  # as after a change of the rules
         assert kinds() == ["Bot Burn", "Bot Rainbow", "One"]
@@ -444,9 +536,112 @@ def test_all_replays_in_one_download(world, monkeypatch):
         for query, wanted in (("", names), (f"?agent={a['entry']}", names), ("?agent=99", [])):
             answer = await t.client.get("/api/ladders/md/replays.zip" + query)
             with zipfile.ZipFile(io.BytesIO(await answer.read())) as archive:
-                assert archive.namelist() == wanted and archive.testzip() is None
+                assert archive.namelist() == wanted + ["labels.jsonl"] and archive.testzip() is None
                 assert all(archive.read(name) == GOOD and not archive.getinfo(name).flag_bits & 8 for name in wanted)
+                assert [json.loads(line)["file"] for line in archive.read("labels.jsonl").decode().splitlines()] == wanted  # one line a replay
     scenario(world, body)
+
+
+def test_a_key_and_an_agent_play_four_matches_at_once_and_no_more(world, monkeypatch):
+    monkeypatch.setattr(service, "WAIT", 3)
+
+    async def body(t):
+        heavy, other, bot = await t.agent("H"), await t.agent("Q"), await t.agent("Bot")
+        t.store.db.execute("UPDATE accounts SET sparring=1 WHERE name='acc Bot'")  # the partner: an opponent for each slot, whoever asks
+        wait = lambda agent, slot, wish="only": t.post("/api/wait", {"entry": agent["entry"], "slot": slot, "deck": agent["deck"], "sparring": wish}, agent["key"])
+        partner = lambda count, first: [wait(bot, f"b{first + i}", "auto") for i in range(count)]
+        again = await t.post("/api/enter", {"ladder": "md", "agent": "H", "version": "1", "decks": [{"name": "deck H", "ydk": YDK}]}, heavy["key"])
+        assert again["limits"] == {"key": 4, "agent": 4} and (await t.get("/api/ladders/md"))["limits"] == {"key": 4, "agent": 4}
+        answers = await asyncio.gather(*(wait(heavy, f"s{i}") for i in range(5)), wait(other, "s"), *partner(6, 0))
+        mine = answers[:5]
+        assert sum(bool(answer["match"]) for answer in mine) == 4 and answers[5]["match"]
+        assert sum(bool(answer["match"]) for answer in answers[6:]) == 5  # the ladder's own partner plays as many as ask for it
+        waiting = next(answer for answer in mine if not answer["match"])
+        assert waiting["queue"]["limit"] == {"of": "key", "most": 4}  # the fifth slot of the key stays in the queue, and is told why
+        # the four count for the whole key: another agent of it, on the other ladder, waits too
+        second = await t.post("/api/enter", {"ladder": "ocg", "agent": "H2", "version": "1", "decks": [{"name": "deck H2", "ydk": YDK}]}, heavy["key"])
+        there = await t.agent("P", "ocg")
+        mine, theirs = await t.pair({**heavy, "entry": second["entry"], "deck": second["decks"][0]["digest"]}, there)
+        assert mine is None and theirs is None
+        # one of the four ends: now the key may begin one more
+        over = next(answer["match"]["id"] for answer in answers[:5] if answer["match"])
+        for number in (1, 2):
+            await t.event(over, number, "a", GOOD)
+        fifth, _ = await asyncio.gather(wait(heavy, "s9"), *partner(1, 10))
+        assert fifth["match"] and sum(match["a"] == heavy["entry"] or match["b"] == heavy["entry"] for match in t.store.playing()) == 4
+        # an agent has its own limit, which shows when the key's is higher
+        monkeypatch.setattr(pairing, "PER_KEY", 6)
+        sixth, _ = await asyncio.gather(wait(heavy, "s10"), *partner(1, 20))
+        assert sixth["match"] is None and sixth["queue"]["limit"] == {"of": "agent", "most": 4}
+    scenario(world, body, rooms=12)
+
+
+def test_a_free_room_goes_to_the_ladder_that_plays_less(world, monkeypatch):
+    monkeypatch.setattr(service, "WAIT", 3)
+
+    async def body(t):
+        md, ocg = [await t.agent(f"M{i}") for i in range(4)], [await t.agent(f"O{i}", "ocg") for i in range(2)]
+        answers = await asyncio.gather(*(t.wait(agent, slot) for agent in md for slot in "xy"), *(t.wait(agent) for agent in ocg))
+        # two rooms, and eight slots of one ladder that could fill them: the two of the other ladder get one all the same
+        assert sum(bool(answer["match"]) for answer in answers[:8]) == 2 and all(answer["match"] for answer in answers[8:])
+    scenario(world, body, rooms=2)
+
+
+def test_the_time_a_slot_was_kept_by_the_limit_is_not_time_without_an_opponent(world, monkeypatch):
+    monkeypatch.setattr(service, "WAIT", 1)
+    monkeypatch.setattr(pairing, "PER_KEY", 1)
+    monkeypatch.setattr(pairing, "PATIENCE", 3)
+
+    async def body(t):
+        h, q, bot = await t.agent("H"), await t.agent("Q"), await t.agent("Bot")
+        t.store.db.execute("UPDATE accounts SET sparring=1 WHERE name='acc Bot'")
+        for _ in range(5):  # a wait here is as short as the pause between two rounds of pairing
+            one, _ = await t.pair(h, q)
+            if one:
+                break
+        both = lambda: asyncio.gather(t.wait(h, "y"), t.wait(bot, "b"))
+        for _ in range(4):  # longer than a slot waits for a participant before it takes the partner
+            kept, partner = await both()
+            assert kept["match"] is None and kept["queue"]["limit"] == {"of": "key", "most": 1} and partner["match"] is None
+        for number in (1, 2):
+            await t.event(one["id"], number, "a", GOOD)
+        free, _ = await both()
+        assert free["match"] is None and free["queue"]["limit"] is None  # it may play now, and first waits for a participant as any slot does
+        for _ in range(6):
+            free, partner = await both()
+            if free["match"]:
+                break
+        assert free["match"] and free["match"]["id"] == partner["match"]["id"]
+    scenario(world, body)
+
+
+def test_a_deck_is_shown_with_the_card_of_its_type_unless_its_participant_named_one(world):
+    path, store = world
+
+    async def body(t):
+        a, b = await t.agent("A"), await t.agent("B")
+        enter = lambda agent, **more: t.post("/api/enter", {"ladder": "md", "agent": agent["name"], "version": "1", "decks": [
+            {"name": "deck " + agent["name"], "ydk": YDK, **more}]}, agent["key"])
+        await enter(b, icon=3)
+        one, _ = await t.pair(a, b)
+        for number in (1, 2):
+            await t.event(one["id"], number, "a", GOOD)
+
+        async def shown():
+            latest = (await t.get("/api/ladders/md"))["latest"]
+            return {latest[side]["agent"]["name"]: latest[side]["deck"]["icon"] for side in "ab"}
+        assert await shown() == {"A": 19, "B": 3}  # the strongest monster of the series, which neither deck holds; and B's own
+        assert [kind["icon"] for kind in (await t.get("/api/ladders/md/decks"))["decks"]] == [19]
+        await enter(a, icon=5)
+        await enter(b)
+        assert await shown() == {"A": 5, "B": 19}
+        assert (await t.client.get("/art/0.jpg")).status == 404
+    scenario(world, body)
+    # a database from before: a type had the card picked from the deck that came last, and a deck did not say whether its own was named
+    store.db.execute("ALTER TABLE decks DROP COLUMN chosen")
+    store.db.execute("UPDATE kinds SET icon=(SELECT icon FROM decks WHERE name='deck B')")
+    again = Store(path / "data/ladder.sqlite3")
+    assert {row["name"]: row["chosen"] for row in again.all("SELECT name, chosen FROM decks")} == {"deck A": 1, "deck B": 0}
 
 
 def test_ladders_do_not_mix_and_accounts_do_not_play_themselves(world, monkeypatch):
@@ -822,7 +1017,7 @@ def test_the_queue_and_the_sparring_partner(world, monkeypatch):
         a, spar = await t.agent("A"), await t.agent("Bot")
         t.store.db.execute("UPDATE accounts SET sparring=1 WHERE name='acc Bot'")
         answer = await t.wait(a)
-        assert answer == {"match": None, "season": "open", "queue": {"waited": 1, "others": 0, "sparring": False, "busy": False, "playing": 0, "paused": False}} \
+        assert answer == {"match": None, "season": "open", "queue": {"waited": 1, "others": 0, "sparring": False, "busy": False, "playing": 0, "paused": False, "limit": None}} \
             or answer["queue"]["waited"] == 2
         bot = asyncio.create_task(t.wait(spar))
         t.ladder.set_switch("PAUSE", True)
@@ -830,8 +1025,12 @@ def test_the_queue_and_the_sparring_partner(world, monkeypatch):
         assert answer["queue"]["sparring"] and answer["queue"]["paused"] and answer["queue"]["waited"] >= 2 and answer["queue"]["others"] == 0
         await bot
         t.ladder.set_switch("PAUSE", False)
-        one, two = await t.pair(a, spar)  # it waited long enough
-        assert one["id"] == two["id"]
+        bot = asyncio.create_task(t.wait(spar))
+        alone = await t.post("/api/wait", {"entry": a["entry"], "slot": "s", "deck": a["deck"], "sparring": "never"}, a["key"])
+        assert alone["match"] is None and not alone["queue"]["sparring"]  # it asked for participants only, however long it has waited
+        assert (await bot)["match"] is None and list(t.ladder.wishes.values()) == ["never"]
+        one, two = await t.pair(a, spar)  # it waited long enough, and takes the partner again
+        assert one["id"] == two["id"] and not t.ladder.wishes
         views = await t.get("/api/ladders/md")
         assert {x["name"]: x["sparring"] for x in views["agents"]} in ({}, {"A": 0, "Bot": 1})
         t.store.void(one["id"], "admin")
@@ -843,6 +1042,99 @@ def test_the_queue_and_the_sparring_partner(world, monkeypatch):
         t.ladder.set_switch("PAUSE", True)
         waits = await asyncio.gather(t.wait(a), t.wait(b), t.wait(spar))
         assert [x["queue"]["others"] for x in waits] == [1, 1, 2]
+    scenario(world, body)
+
+
+def test_a_match_with_the_sparring_partner_is_not_rated(world, monkeypatch):
+    monkeypatch.setattr(service, "WAIT", 1.5)
+
+    async def body(t):
+        a, b, spar = await t.agent("A"), await t.agent("B"), await t.agent("Bot")
+        t.store.db.execute("UPDATE accounts SET sparring=1 WHERE name='acc Bot'")
+        wait = lambda agent, wish: t.post("/api/wait", {"entry": agent["entry"], "slot": "s", "deck": agent["deck"], "sparring": wish}, agent["key"])
+        entry = lambda agent: t.store.one("SELECT games, elo FROM entries WHERE id=?", agent["entry"])
+        page = lambda agent: t.get(f"/api/ladders/md/agents/{agent['entry']}")
+        # who asks for the partner only gets it without the wait, and the other participant is not for it
+        keen, other, bot = await asyncio.gather(wait(a, "only"), wait(b, "auto"), t.wait(spar))
+        practice = keen["match"]["id"]
+        assert bot["match"]["id"] == practice and keen["match"]["rated"] is False and other["match"] is None
+        for number in (1, 2):
+            await t.event(practice, number, "a" if keen["match"]["goes_first"] else "b")
+        row = t.store.match(practice)
+        assert row["status"] == "done" and not row["rated"] and row["before_a"] == row["after_a"] == 1500  # for a version before this rule
+        assert entry(a) == {"games": 0, "elo": 1500} and entry(spar) == {"games": 0, "elo": 1500}
+        assert t.store.one("SELECT COUNT(*) AS n FROM scores")["n"] == 0
+        view = await t.get("/api/ladders/md")
+        assert view["matches"] == 1 and view["latest"]["rated"] is False and view["latest"]["a"]["after"] is None
+        assert {x["name"]: (x["games"], x["unrated"], x["first"], x["form"]) for x in view["agents"]} == {
+            "A": (0, 2, [0, 0, 0], []), "Bot": (0, 2, [0, 0, 0], [])}  # B has not played; both are shown though no game of theirs counts
+        mine = await page(a)
+        assert (mine["games"], mine["unrated"], mine["rank"], mine["history"], mine["decks"], mine["opponents"]) == (0, 2, None, [], [], [])
+        assert [m["id"] for m in mine["recent"]] == [practice] and (await t.get("/api/ladders/md/decks")) == {"decks": [], "ranks": []}
+        # the two participants do not meet while one of them asks for the partner only
+        keen, other = await asyncio.gather(wait(a, "only"), wait(b, "auto"))
+        assert keen["match"] is None and other["match"] is None and keen["queue"]["others"] == 0 == other["queue"]["others"]
+        assert not keen["queue"]["sparring"] and not keen["queue"]["busy"]
+        # a match between them is rated as ever
+        one, two = await t.pair(a, b)
+        assert one["id"] == two["id"] and one["rated"] is True
+        for number in (1, 2):
+            await t.event(one["id"], number, "a" if one["goes_first"] else "b")
+        assert entry(a)["games"] == 2 == entry(b)["games"] and entry(a)["elo"] > 1500 > entry(b)["elo"] and entry(spar) == {"games": 0, "elo": 1500}
+        view, mine = await t.get("/api/ladders/md"), await page(a)
+        assert view["matches"] == 2 and {x["name"]: (x["games"], x["unrated"], x["form"]) for x in view["agents"]} == {
+            "A": (2, 2, ["w", "w"]), "B": (2, 0, ["l", "l"]), "Bot": (0, 2, [])}
+        assert [x["name"] for x in view["agents"]] == ["A", "B", "Bot"]  # who has no rated game comes last, not at 1500 between the others
+        assert (mine["games"], mine["unrated"], len(mine["history"]), len(mine["opponents"])) == (2, 2, 1, 1)
+        assert [(m["id"], m["rated"]) for m in mine["recent"]] == [(one["id"], True), (practice, False)]
+        listed = lambda query="": t.get("/api/ladders/md/matches" + query)
+        assert (await listed())["total"] == 2 and (await listed(f"?agent={spar['entry']}"))["total"] == 1 == (await listed(f"?agent={b['entry']}"))["total"]
+        by_type = await listed(f"?deck={mine['decks'][0]['deck']['kind']}")  # a deck type lists what its ranking is made of
+        assert by_type["total"] == 1 and [m["id"] for m in by_type["matches"]] == [one["id"]]
+        # the administrator may void it and take that back, and nothing else moves
+        elo = entry(a)["elo"]
+        t.store.annul(practice)
+        assert t.store.match(practice)["status"] == "void" and (await listed())["total"] == 1 and entry(a) == {"games": 2, "elo": elo}
+        t.store.restore(practice)
+        assert t.store.match(practice)["status"] == "done" and (await listed())["total"] == 2 and entry(a) == {"games": 2, "elo": elo}
+        # a version before this one rated such matches: the next start takes them out again, with what they gave
+        t.store.db.execute("UPDATE matches SET rated=1, before_a=1500, after_a=1520, error_a=100, before_b=1500, after_b=1480, error_b=100 WHERE id=?", (practice,))
+        t.store.db.execute("UPDATE entries SET games=games+2 WHERE id IN (?,?)", (a["entry"], spar["entry"]))
+        t.store.count_again()
+        t.store.refit(t.store.season("md")["id"])
+        assert not t.store.match(practice)["rated"] and entry(spar) == {"games": 0, "elo": 1500} and entry(a)["games"] == 2
+        assert abs(entry(a)["elo"] - elo) < 1e-6 and (await page(a))["recent"][1]["a"]["after"] is None
+        # and what such a version reads of a finished match is there again, should the service go back to it
+        t.store.db.execute("UPDATE matches SET before_a=NULL, after_a=NULL, error_a=NULL, before_b=NULL, after_b=NULL, error_b=NULL WHERE id=?", (practice,))
+        t.store.count_again()
+        row = t.store.match(practice)
+        assert {row["after_a"], row["after_b"]} == {entry(a)["elo"], 1500} and None not in (row["before_a"], row["error_a"], row["before_b"], row["error_b"])
+    scenario(world, body)
+
+
+def test_who_plays_the_partner_only_keeps_nobody_waiting(world, monkeypatch):
+    monkeypatch.setattr(service, "WAIT", 1.5)
+    monkeypatch.setattr(pairing, "PATIENCE", 0)
+
+    async def body(t):
+        a, b, spar = await t.agent("A"), await t.agent("B"), await t.agent("Bot")
+        t.store.db.execute("UPDATE accounts SET sparring=1 WHERE name='acc Bot'")
+        wait = lambda agent, wish, slot="s": t.post("/api/wait", {"entry": agent["entry"], "slot": slot, "deck": agent["deck"], "sparring": wish}, agent["key"])
+        one, two = await t.pair(b, spar)  # B found nobody and has just played the partner
+        for number in (1, 2):
+            await t.event(one["id"], number, "a")
+        keen, bot = await asyncio.gather(wait(a, "only"), wait(spar, "auto"))
+        assert keen["match"]["id"] == bot["match"]["id"] and t.ladder.keen == {keen["match"]["id"]: a["entry"]}
+        t.ladder.set_switch("PAUSE", True)
+        waits, _ = await asyncio.gather(wait(b, "auto"), wait(spar, "auto", "s2"))
+        # A is playing, but it will not meet B after that either: B does not wait ten minutes for it, and the partner is for B
+        assert waits["match"] is None and not waits["queue"]["busy"] and waits["queue"]["sparring"] and waits["queue"]["playing"] == 1
+        t.ladder.set_switch("PAUSE", False)
+        again, _ = await asyncio.gather(wait(b, "auto"), wait(spar, "auto", "s2"))
+        assert again["match"] and again["match"]["rated"] is False
+        t.store.void(keen["match"]["id"], "admin")
+        await t.ladder.watch()
+        assert not t.ladder.keen
     scenario(world, body)
 
 

@@ -199,14 +199,15 @@ def test_a_program_that_is_ended_leaves_in_order(tmp_path, busy, deaf, waited_fo
     match = {"id": 1, "host": "127.0.0.1", "port": room.getsockname()[1], "code": "c", "games": 2, "played": 0, "goes_first": True,
              "deck": {"name": "d", "main": [1], "extra": []}}
     answers = {"/api/enter": {"entry": 1, "season": 1, "environment": "e", "update": None, "decks": [{"name": "d", "digest": "x"}]},
-               "/api/wait": {"match": match}}
+               "/api/wait": {"match": match}, "/api/leave": {"left": 1}}
+    asked = []
 
     class Ladder(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             self.reply(cards)
 
         def do_POST(self):
-            self.rfile.read(int(self.headers["Content-Length"]))
+            asked.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
             self.reply(json.dumps(answers[self.path]).encode())
 
         def reply(self, body):
@@ -226,7 +227,8 @@ def test_a_program_that_is_ended_leaves_in_order(tmp_path, busy, deaf, waited_fo
     (tmp_path / "key").write_text("key")
     program = subprocess.Popen(
         [sys.executable, "-u", "-m", "ladder_sdk", "play", "--server", f"http://127.0.0.1:{server.server_port}", "--key-file", str(tmp_path / "key"),
-         "--ladder", "md", "--agent", str(tmp_path / "slow_agent.py"), "--name", "x", "--version", "1", "--deck", str(ROOT / "example.ydk")],
+         "--ladder", "md", "--agent", str(tmp_path / "slow_agent.py"), "--name", "x", "--version", "1", "--deck", str(ROOT / "example.ydk"),
+         *["--sparring", "never"] * deaf],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=ROOT,
         env={"LADDER_LANG": "en", "LADDER_CACHE": str(tmp_path / "cache"), "PYTHONDONTWRITEBYTECODE": "1", "PATH": ""})
     try:
@@ -252,6 +254,22 @@ def test_a_program_that_is_ended_leaves_in_order(tmp_path, busy, deaf, waited_fo
     assert program.returncode == 0 and (tmp_path / "stepped").exists() == waited_for and "Traceback" not in said, said
     assert busy - 1 < took < busy + 5 if waited_for else took < command.LEAVE + 8, took
     assert deaf or ("stopped;" in said and ("without waiting" in said) != waited_for), said
+    waits = [body["slot"] for path, body in asked if path == "/api/wait"]
+    assert {body["sparring"] for path, body in asked if path == "/api/wait"} == {"never" if deaf else "auto"}  # the choice goes with every request
+    assert [body for path, body in asked if path == "/api/leave"] == [{"slots": waits[:1]}]  # the ladder is told, whatever comes after
+
+
+def test_leaving_tells_the_ladder_before_it_waits():
+    seats, order = command.Seats(["s", "t"]), []
+    seats.games["s"] = SimpleNamespace(leave=lambda: order.append("game"))
+    seats.out("s")
+    seats.out("t")
+
+    def tell():
+        order.append("ladder" if seats.leaving.is_set() and seats.stop.is_set() else "too early")
+        raise OSError("the ladder cannot be reached")
+
+    assert seats.leave(tell) and order == ["game", "ladder"]  # and it leaves also when the ladder cannot be told
 
 
 def test_a_name_beyond_16_bits_can_be_sent():
@@ -311,6 +329,20 @@ def test_the_queue_is_explained_when_the_reason_changes(monkeypatch):
         tell(queue)
         now[0] += step
     assert len(said) == 4  # first, paused, no longer paused, and again after five minutes
+
+
+def test_the_queue_says_what_the_choice_about_the_partner_means(monkeypatch):
+    said = []
+    monkeypatch.setattr(command, "log", said.append)
+    monkeypatch.setattr("ladder_sdk.text.LANGUAGE", "en")
+    empty = {"waited": 25, "others": 0, "sparring": False, "busy": True, "playing": 1, "paused": False}
+    only = command.Queue("only")
+    only(empty)  # the partner is playing somebody else, or is away: the participants who play do not matter to this slot
+    only(empty | {"sparring": True})
+    command.Queue()(empty | {"sparring": True})
+    command.Queue("never")(empty)
+    assert "sparring partner is playing others or is offline" in said[0] and "the sparring partner comes next (not rated)" in said[1]
+    assert "no other participant is waiting" in said[2] and "(not rated)" in said[2] and "other participants are playing" in said[3]
 
 
 def test_check_tells_about_the_decks(monkeypatch, tmp_path, capsys):
