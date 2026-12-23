@@ -32,7 +32,10 @@ SHORTEST = 3  # seconds; a WindBot that ends sooner has not played: it ends with
 
 
 def log(text):
-    print(text, flush=True)
+    try:
+        print(text, flush=True)
+    except (OSError, ValueError):  # where it goes is gone or full; the slots must go on all the same
+        pass
 
 
 class Cards:
@@ -136,7 +139,7 @@ def seat(args, cards, legal, room, ladder, slot):
             done = match["id"]  # also if it leaves too early: it cannot join a running duel again, so it forfeits
             try:
                 worked = play(args, cards, match, [deck["name"] for deck in decks])
-            except (OSError, subprocess.SubprocessError) as problem:
+            except Exception as problem:  # whatever it was, WindBot did not play
                 log(f"{ladder} {slot}: {problem!r}")
                 worked = False
             pause = 0 if worked else min(3600, pause * 2 or 60)  # a WindBot that does not run must not hand out wins

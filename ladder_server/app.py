@@ -138,6 +138,10 @@ class Ladder:
         self.engine_seen = 0
         self.held_until = 0  # no new rooms before this, after the gateway failed
         self.resting = {}  # slot: when it may be paired again
+        self.told = {}  # slot: the match it was last given; from then on the match counts for it
+        self.asking = {}  # slot: how many of its requests are waiting now
+        self.leaving = set()  # slots that left before they were told the match that was being made for them
+        self.unsparred = set()  # slots in the queue that asked not to be given the sparring partner
         self.tables = {}  # (season, ranking): (when, answer)
         self.admin = Admin(self, config["admin_key"])
         for name in ("replays", "art"):
@@ -285,6 +289,7 @@ class Ladder:
         entry = self.store.entry(int(body["entry"]))
         if not entry or entry["account"] != account["id"]:
             raise Refused("没有这个报名记录", "no such entry", "この参加登録はありません")
+        self.leaving.discard(slot)  # it is here
         match = self.store.match_of_slot(slot)
         deadline = time.monotonic() + WAIT
         while match and match["id"] == body.get("done"):  # played, but the gateway has not reported it yet
@@ -293,7 +298,7 @@ class Ladder:
             await asyncio.sleep(0.5)
             match = self.store.match_of_slot(slot)
         if match:
-            return web.json_response({"match": self.assignment(match, slot)})
+            return self.hand(match, slot)
         future = self.opening.get(slot)  # asked again while its room is being opened: the same match answers both
         if not future:
             sdk.refuse_old(request)  # it was let in before the update; a match it already has is still played
@@ -312,17 +317,67 @@ class Ladder:
             since = self.queued[slot][1] if slot in self.queue_now() else time.time()
             self.waiting[slot] = (entry, deck, slot, future)
             self.seen_waiting(slot, entry, since)
+            self.unsparred = self.unsparred.intersection(self.queued) - {slot} | ({slot} if body.get("sparring") is False else set())
+        self.asking[slot] = self.asking.get(slot, 0) + 1
+        dropped = False
         try:
             match = await asyncio.wait_for(asyncio.shield(future), WAIT)
         except asyncio.TimeoutError:
             match = None
+        except asyncio.CancelledError:  # the connection is gone: its program ended, or the line broke
+            dropped = True
+            raise
         finally:
+            self.asking[slot] -= 1
+            if not self.asking[slot]:
+                del self.asking[slot]
             if slot in self.waiting and self.waiting[slot][3] is future:
                 del self.waiting[slot]
                 self.seen_waiting(slot, entry, self.queued[slot][1])
+            if dropped and slot not in self.asking and self.untold(slot):
+                self.leaving.add(slot)  # start() or watch() makes the match void, unless the slot asks again before
+        match = match and self.store.match_of_slot(slot)  # void by now, if one of the two left before it was told
         if match:
-            return web.json_response({"match": self.assignment(match, slot)})
+            return self.hand(match, slot)
         return web.json_response({"match": None, "season": "open", "queue": self.queue(slot, entry)})
+
+    def hand(self, match, slot):
+        """The answer that gives a slot its match. From here on the match counts for it: who does not come loses."""
+        self.told[slot] = match["id"]
+        return web.json_response({"match": self.assignment(match, slot)})
+
+    def untold(self, slot):
+        """The match that was made for this slot and that it has not been told, or True while its room is being opened.
+        What a slot was told is not kept over a restart, so an older match counts as told."""
+        if slot in self.opening:
+            return True
+        match = self.store.match_of_slot(slot)
+        return match if match and self.told.get(slot) != match["id"] and match["created"] >= self.born else None
+
+    async def withdraw(self, slot, forget=False):
+        """This slot gets no match now. A match that was made for it and that it was never told is void: nobody would
+        come to play it, and the other would wait and then win without a game. forget: it also loses its place in the
+        queue, which a slot whose line broke keeps for a while."""
+        waiting = self.waiting.pop(slot, None)
+        if waiting and not waiting[3].done():
+            waiting[3].set_result(None)
+        if forget:
+            self.queued.pop(slot, None)
+        match = self.untold(slot)
+        if match is True:
+            self.leaving.add(slot)  # start() looks at it once the room is there
+        elif match:
+            await self.void(match, "left")
+
+    async def leave(self, request):
+        """The agent's program is ending. Its slots leave the queue at once, not only when they are missed."""
+        account = self.account(request)
+        slots = (await request.json())["slots"]
+        if not isinstance(slots, list) or len(slots) > 64:
+            raise Refused("请提交不超过 64 个席位", "send at most 64 slots", "スロットは 64 個までです")
+        for name in slots:
+            await self.withdraw(f"{account['id']}:{str(name)[:64]}", forget=True)
+        return web.json_response({"left": len(slots)})
 
     def seen_waiting(self, slot, entry, since):
         self.queued = self.queue_now() | {slot: (entry, since, time.time())}
@@ -337,7 +392,7 @@ class Ladder:
         others = [other for name, (other, *_) in now.items() if name != slot and other["season"] == entry["season"]]
         playing = self.running(entry["season"])
         return {"waited": round(time.time() - now[slot][1]) if slot in now else 0, "others": sum(self.fits(entry, other) for other in others),
-                "sparring": any(other["sparring"] for other in others) and not self.patient(slot, entry, playing),
+                "sparring": any(other["sparring"] for other in others) and slot not in self.unsparred and not self.patient(slot, entry, playing),
                 "busy": self.busy(entry, playing), "playing": len(playing), "paused": self.switch("PAUSE")}
 
     @staticmethod
@@ -389,7 +444,8 @@ class Ladder:
                         candidates.append(pairing.Waiting(slot, entry["id"], entry["account"], bool(entry["internal"]),
                                                           self.store.strength(entry["id"], deck["kind"]), games, load.get(entry["id"], 0),
                                                           bool(entry["sparring"]), time.time() - self.queued[slot][1],
-                                                          pairing.SECOND if self.patient(slot, entry, playing) else pairing.PATIENCE))
+                                                          pairing.SECOND if self.patient(slot, entry, playing) else pairing.PATIENCE,
+                                                          slot not in self.unsparred))
                 pair = pairing.choose(candidates, counts, self.rng)
                 if not pair or not await self.start(season, *pair):
                     break
@@ -423,18 +479,25 @@ class Ladder:
                                          slots[0], slots[1], seeds, self.engine)
         if number is None:  # the season was closed meanwhile
             return False
+        places = {}
         for slot in slots:
             self.opening[slot] = self.waiting.pop(slot)[3]
-            self.queued.pop(slot, None)
+            places[slot] = self.queued.pop(slot, None)
         try:
             opened = await self.open_room(season, number, people, chosen, seeds)
-            if opened:
+            if opened and self.leaving.intersection(slots):  # one of them left meanwhile, and neither has been told
+                await self.void(self.store.match(number), "left")
+                for slot, place in places.items():  # the other has not waited for nothing
+                    if place and slot not in self.leaving:
+                        self.queued[slot] = (*place[:2], time.time())
+            elif opened:
                 for slot, (other, *_) in zip(slots, reversed(people)):
                     self.sparred.pop(slot, None)
                     if other["sparring"]:
                         self.sparred[slot] = 0
             return opened
         finally:
+            self.leaving.difference_update(slots)
             for slot in slots:
                 future = self.opening.pop(slot)
                 if not future.done():
@@ -553,8 +616,13 @@ class Ladder:
     async def watch(self):
         """Faults void a match, and so do two no-shows; an agent that alone fails to come, to hand in its deck or to
         come back loses. While this service was down nobody could come back, so no time counts from before its start."""
-        now = time.time()
-        for match in self.store.playing():
+        for slot in [slot for slot in self.leaving if slot not in self.opening]:  # dropped just when its room was there
+            self.leaving.discard(slot)
+            await self.withdraw(slot)
+        now, playing = time.time(), self.store.playing()
+        running = {match["id"] for match in playing}
+        self.told = {slot: number for slot, number in self.told.items() if number in running}
+        for match in playing:
             age = now - max(match["created"], self.born)
             if not match["session"]:
                 if age > 60:
@@ -895,6 +963,7 @@ class Ladder:
             web.post("/api/check", self.check_decks),
             web.post("/api/enter", self.enter),
             web.post("/api/wait", self.wait),
+            web.post("/api/leave", self.leave),
             web.post("/api/internal/duel-events", self.duel_event),
             web.get("/api/ladders", self.ladders),
             web.get("/api/ladders/{ladder}", self.table),

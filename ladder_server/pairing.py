@@ -20,6 +20,7 @@ class Waiting:
     sparring: bool = False  # one of the ladder's own agents: it plays those who find nobody else, and never another of its kind
     waited: float = 0
     patience: float = PATIENCE
+    spars: bool = True  # False: it asked to meet participants only, and waits for one however long that takes
 
 
 def choose(waiting, pair_games, rng):
@@ -29,7 +30,7 @@ def choose(waiting, pair_games, rng):
     for one in order:
         others = [w for w in order if w.entry != one.entry
                   and (w.account != one.account or (one.internal and w.internal))]
-        if not others and one.waited >= one.patience:
+        if not others and one.spars and one.waited >= one.patience:
             others = [w for w in waiting if w.sparring]
         if not others:
             continue

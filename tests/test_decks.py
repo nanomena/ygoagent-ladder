@@ -143,6 +143,8 @@ def test_pairing():
     patient = pairing.Waiting("late", 1, 1, False, 1500, 5, waited=pairing.PATIENCE, patience=pairing.SECOND)
     assert pairing.choose([patient, spar], {}, rng) is None
     assert pairing.choose([late, spar], {}, rng) == ("late", "spar") and pairing.choose([spar, spar], {}, rng) is None
+    alone = pairing.Waiting("alone", 1, 1, False, 1500, 5, waited=10 * pairing.SECOND, spars=False)  # it asked for participants only
+    assert pairing.choose([alone, spar], {}, rng) is None and set(pairing.choose([alone, spar, w("y", 2, 2)], {}, rng)) == {"alone", "y"}
     assert {frozenset(pairing.choose([late, spar, w("y", 2, 2)], {}, rng)) for _ in range(50)} == {frozenset(("late", "y"))}
     assert pairing.choose([], {}, rng) is None
     assert pairing.choose([w("x", 1, 1), w("y", 1, 1)], {}, rng) is None  # the same agent twice

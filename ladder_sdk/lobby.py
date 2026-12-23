@@ -72,9 +72,15 @@ class Lobby:
     def enter(self, ladder, agent, version, decks):
         return self.patiently("/api/enter", {"ladder": ladder, "agent": agent, "version": version, "decks": decks})
 
-    def wait(self, entry, slot, deck, done=None):
-        """done: the match just played here; the server may learn of its end a little later than the agents do."""
-        return self.patiently("/api/wait", {"entry": entry, "slot": slot, "deck": deck, "done": done})
+    def wait(self, entry, slot, deck, done=None, sparring=True):
+        """done: the match just played here; the server may learn of its end a little later than the agents do.
+        sparring: False to meet participants only, and never the ladder's sparring partner."""
+        return self.patiently("/api/wait", {"entry": entry, "slot": slot, "deck": deck, "done": done, "sparring": sparring})
+
+    def leave(self, slots):
+        """The program is ending: the ladder takes these slots out of its queue at once. A slot that only stops asking
+        may still be given a match for some seconds, which nobody would come to play."""
+        return self.call("/api/leave", {"slots": slots}, timeout=3)
 
     def card_database(self, directory):
         """The server's card database, downloaded again only when it changed."""

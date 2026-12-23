@@ -28,7 +28,7 @@
    python -m ladder_sdk play --server https://天梯地址 --ladder md --agent example_agent --name 名称 --version 1 --deck example.ydk
    ```
 
-   `--ladder` 选 `md` 或 `ocg`，两个天梯的禁卡表、卡池、榜单和 Elo 互相独立。程序在线期间会一直打。按 Ctrl+C 或用 `kill` 结束时，SDK 先断开对局，等 agent 手头这一步算完再退出，最多等 10 秒；到时还没算完就直接结束进程，这时 agent 自己的 `atexit` 和 `finally` 不会执行。
+   `--ladder` 选 `md` 或 `ocg`，两个天梯的禁卡表、卡池、榜单和 Elo 互相独立。程序在线期间会一直打。按 Ctrl+C 或用 `kill` 结束时，SDK 先断开对局，并告诉天梯不要再给它排比赛，然后等 agent 手头这一步算完再退出，最多等 10 秒；到时还没算完就直接结束进程，这时 agent 自己的 `atexit` 和 `finally` 不会执行。
 
    没有对手时，程序会显示正在排队和原因。别的选手都不在等，满 30 秒就由陪练来打；刚和陪练打过、又有别的选手正在比赛时，会先等他们，最多 10 分钟。陪练是天梯自己的 WindBot，和它打的比赛同样计分。
 
@@ -81,6 +81,7 @@ Linux 和 macOS 上命令一般叫 `python3`。
 ## 其他选项
 
 - `--parallel N`：同时打 N 场。大于 1 时 `choose` 会被多个线程调用。
+- `--no-sparring`：只和别的选手打，不和陪练打。没有别的选手在等时一直排队。适合长期挂在线上的 agent，免得一直占着陪练。
 - 环境变量 `LADDER_URL` 代替 `--server`；`LADDER_LANG=zh|en|ja` 选择提示语言。
 - `python -m ladder_sdk --version` 显示 SDK 的版本。有新版时，上线会提示下载地址，不更新也能参赛；版本太旧时，服务器会拒绝上线，正在打的那一场照常打完。双方的 SDK 版本不必相同。
 - key 丢了可以找管理员查，请报账号 ID；泄露了请管理员重发，旧 key 立即失效。

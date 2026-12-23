@@ -20,7 +20,7 @@ const table=(heads,rows)=>rows.length?'<div class="scroll"><table><thead><tr>'+h
 const panel=(title,body)=>'<section class="panel"><h2>'+title+'</h2>'+body+'</section>';
 const button=(label,action)=>'<button type="button" data-act="'+esc(JSON.stringify(action))+'">'+label+'</button>';
 const up=x=>x?t('正常','up','正常'):'<span class="bad">'+t('连不上','down','接続不可')+'</span>';
-const why=r=>({absent:t('没人进房或一方缺席','an agent did not arrive','入室なし'),fault:t('服务器或引擎故障','server or engine fault','サーバー障害'),room:t('开房失败','no room','部屋の作成失敗'),deck:t('录像卡组不符','deck mismatch','デッキ不一致'),admin:t('管理员作废','by administrator','管理者による無効'),'too long':t('超过 3 小时','over 3 hours','3 時間超過')})[r]||esc(r);
+const why=r=>({absent:t('没人进房或一方缺席','an agent did not arrive','入室なし'),fault:t('服务器或引擎故障','server or engine fault','サーバー障害'),room:t('开房失败','no room','部屋の作成失敗'),deck:t('录像卡组不符','deck mismatch','デッキ不一致'),admin:t('管理员作废','by administrator','管理者による無効'),'too long':t('超过 3 小时','over 3 hours','3 時間超過'),left:t('一方在得知对局前退出','an agent left before it was told','通知前に退出')})[r]||esc(r);
 function login(){data=null;$('out').hidden=true;view.innerHTML=panel(t('管理员登录','Administrator login','管理者ログイン'),'<form class="filters" id="login"><label>'+t('管理密钥','Admin key','管理キー')+' <input name="key" type="password" required autocomplete="current-password"></label><button>'+t('登录','Log in','ログイン')+'</button></form>');
 $('login').onsubmit=async e=>{e.preventDefault();try{await call('login',{key:new FormData(e.target).get('key')});load()}catch{}}}
 function draw(){const d=data,m=d.machine;$('out').hidden=false;$('out').textContent=t('退出','Log out','ログアウト');

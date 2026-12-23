@@ -141,15 +141,23 @@ class Seats:
                 raise Left
             self.inside.add(slot)
 
-    def leave(self):
-        """False if a slot is still in the participant's code after LEAVE seconds, or when asked to leave once more."""
+    def leave(self, tell=None):
+        """False if a slot is still in the participant's code after LEAVE seconds, or when asked to leave once more.
+        tell: lets the ladder know, so that it gives the slots that wait no match which nobody would play."""
         try:
+            deadline = time.monotonic() + LEAVE
             with self.free:
                 self.leaving.set()
                 self.stop.set()
                 for game in list(self.games.values()):
                     game.leave()
-                return self.free.wait_for(lambda: not self.inside, LEAVE)
+            try:
+                if tell:
+                    tell()
+            except Exception:  # the ladder cannot be reached, or it is an older one: it will miss the slots by itself
+                pass
+            with self.free:
+                return self.free.wait_for(lambda: not self.inside, max(0, deadline - time.monotonic()))
         except KeyboardInterrupt:
             return False
 
@@ -181,7 +189,7 @@ def play_slot(lobby, args, entry, picker, module, cards, slot, seats):
     while not stop.is_set():
         try:
             with seats.outside(slot):
-                answer = lobby.wait(entry, slot, wanted, done)
+                answer = lobby.wait(entry, slot, wanted, done, not getattr(args, "no_sparring", False))
         except LobbyError as problem:
             log(say(f"天梯拒绝了请求：{problem}", f"the ladder refused: {problem}", f"ラダーに拒否されました：{problem}"))
             stop.set()
@@ -243,6 +251,9 @@ def play(args):
     log(say(f"已报名 {args.ladder} {season}：{args.name} {args.version}，卡组 {names}",
             f"entered {args.ladder} {season}: {args.name} {args.version}, decks {names}",
             f"{args.ladder} {season}に参加しました：{args.name} {args.version}、デッキ {names}"))
+    if args.no_sparring:
+        log(say("只和别的选手打，不和陪练打（--no-sparring）。没有人在等时会一直排队。", "playing other participants only, never the sparring partner (--no-sparring); it waits while nobody else does.",
+                "ほかの参加者とだけ対戦し、練習相手とは対戦しません（--no-sparring）。相手がいない間は待ち続けます。"))
     newest = entered.get("update")
     if newest:
         log(say(f"SDK 有新版 {newest}，现在用的是 {__version__}，可以继续比赛。下载：{lobby.url}/files/sdk.zip",
@@ -266,7 +277,7 @@ def play(args):
         try:  # whatever happens here, Python must not end while a slot is in the agent
             quietly(log, say("已退出。3 分钟内没有重新上线，正在打的比赛会判负。", "stopped; a running match counts as lost unless you are back within 3 minutes.",
                              "終了しました。3 分以内に戻らなければ、進行中のマッチは負けになります。"))
-            left = seats.leave()
+            left = seats.leave(lambda: lobby.leave([slot for slot, _ in slots]))
             if not left:
                 quietly(log, say("agent 这一步还没有算完，不再等它，直接结束进程。", "the agent is still working on its step; ending the program without waiting for it.",
                                  "エージェントの処理がまだ終わっていないため、待たずにプログラムを終了します。"))
@@ -326,6 +337,8 @@ def main():
     online.add_argument("--key-file", default="key.txt")
     online.add_argument("--parallel", type=int, default=1, help=say("同时打几场；大于 1 时 choose 会被多个线程调用", "matches at once; above 1, choose is called from several threads", 
                         "同時に行うマッチ数。2 以上では choose が複数スレッドから呼ばれる"))
+    online.add_argument("--no-sparring", action="store_true", help=say("只和别的选手打，不和陪练打", "play other participants only, never the sparring partner",
+                                                                       "ほかの参加者とだけ対戦し、練習相手とは対戦しない"))
     for command in (register, online, tested):
         command.add_argument("--server", default=SERVER, required=not SERVER and command is not tested, help=say("天梯网址", "ladder address", "ラダーの URL"))
         command.add_argument("--ca-file", help=say("自签证书文件", "CA file for a private certificate", "自己署名証明書のファイル"))

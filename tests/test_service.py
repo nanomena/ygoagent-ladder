@@ -240,6 +240,63 @@ def test_a_slot_that_asks_again_while_its_room_opens_gets_the_same_match(world):
     scenario(world, body)
 
 
+def test_a_slot_that_left_gets_no_match(world):
+    async def body(t):
+        a, b, c = [await t.agent(name) for name in "ABC"]
+        matches = lambda: [(row["status"], row["void_reason"]) for row in t.store.all("SELECT status, void_reason FROM matches ORDER BY id")]
+
+        def leave(agent):
+            return t.post("/api/leave", {"slots": ["s", "never seen"]}, agent["key"])
+
+        t.ladder.set_switch("PAUSE", True)
+        asked = [asyncio.create_task(t.wait(p)) for p in (a, b)]
+        await until(lambda: len(t.ladder.waiting) == 2)
+        assert await leave(a) == {"left": 2}  # its program is ending: out of the queue at once; B's slot of the same name stays
+        assert len(t.ladder.waiting) == len(t.ladder.queue_now()) == 1 and (await asked[0])["match"] is None
+        t.gateway.slow.clear()
+        asked[0] = asyncio.create_task(t.wait(a))
+        await until(lambda: len(t.ladder.waiting) == 2)
+        t.ladder.set_switch("PAUSE", False)
+        await until(lambda: t.store.playing())
+        await leave(a)  # while their room is being opened: neither knows of the match yet, so there is none
+        t.gateway.slow.set()
+        assert [answer["match"] for answer in await asyncio.gather(*asked)] == [None, None]
+        assert matches() == [("void", "left")] and t.gateway.closed == ["s1"] and not t.ladder.leaving and not t.ladder.opening
+        assert len(t.ladder.queue_now()) == 1  # B has not waited for nothing
+        t.ladder.set_switch("PAUSE", True)
+        gone = asyncio.create_task(t.wait(c))
+        await until(lambda: t.ladder.waiting)
+        gone.cancel()  # a program that ended without a word: its request is dropped, long before it would run out
+        await until(lambda: not t.ladder.waiting)
+        assert not t.ladder.leaving
+        for back, outcome in ((False, ("void", "left")), (True, ("playing", None))):
+            t.ladder.set_switch("PAUSE", True)
+            t.gateway.slow.clear()
+            asked = [asyncio.create_task(t.wait(p)) for p in (b, c)]
+            await until(lambda: len(t.ladder.waiting) == 2)
+            t.ladder.set_switch("PAUSE", False)
+            await until(lambda: len(matches()) == 2 + back)
+            asked[1].cancel()  # dropped while their room is being opened
+            await until(lambda: t.ladder.leaving)
+            if back:  # the line had only broken, and it asks again before the room is there: the match is played
+                asked[1] = asyncio.create_task(t.wait(c))
+                await until(lambda: not t.ladder.leaving)
+            t.gateway.slow.set()
+            answers = [answer["match"] for answer in await asyncio.gather(*asked[:1 + back])]
+            assert matches()[1 + back] == outcome and [bool(answer) for answer in answers] == [back] * (1 + back)
+        slot = next(slot for slot, number in t.ladder.told.items() if number == answers[1]["id"])
+        await leave(c)  # it was told: the match stands, and who does not come loses it
+        await t.ladder.watch()
+        assert matches()[2] == ("playing", None) and (await t.wait(b))["match"]["id"] == answers[0]["id"]
+        del t.ladder.told[slot]
+        t.ladder.leaving.add(slot)  # dropped in the moment between the room and the answer
+        await t.ladder.watch()
+        assert matches()[2] == ("void", "left") and not t.ladder.leaving
+        await t.post("/api/leave", {"slots": "s"}, a["key"], status=400)
+        await t.post("/api/leave", {"slots": ["s"]}, "no key", status=401)
+    scenario(world, body)
+
+
 @pytest.mark.parametrize("broken", [False, True])
 def test_closing_the_season_does_not_take_an_assigned_match_away(world, monkeypatch, broken):
     async def body(t):
@@ -830,8 +887,12 @@ def test_the_queue_and_the_sparring_partner(world, monkeypatch):
         assert answer["queue"]["sparring"] and answer["queue"]["paused"] and answer["queue"]["waited"] >= 2 and answer["queue"]["others"] == 0
         await bot
         t.ladder.set_switch("PAUSE", False)
-        one, two = await t.pair(a, spar)  # it waited long enough
-        assert one["id"] == two["id"]
+        bot = asyncio.create_task(t.wait(spar))
+        alone = await t.post("/api/wait", {"entry": a["entry"], "slot": "s", "deck": a["deck"], "sparring": False}, a["key"])
+        assert alone["match"] is None and not alone["queue"]["sparring"]  # it asked for participants only, however long it has waited
+        assert (await bot)["match"] is None and len(t.ladder.unsparred) == 1
+        one, two = await t.pair(a, spar)  # it waited long enough, and takes the partner again
+        assert one["id"] == two["id"] and not t.ladder.unsparred
         views = await t.get("/api/ladders/md")
         assert {x["name"]: x["sparring"] for x in views["agents"]} in ({}, {"A": 0, "Bot": 1})
         t.store.void(one["id"], "admin")
