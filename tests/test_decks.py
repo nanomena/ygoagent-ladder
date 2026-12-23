@@ -42,7 +42,7 @@ LEGAL = [c for c in range(4, 18) for _ in range(3)][:40]
 def test_legal_deck_and_icon(cards, environment):
     legal = deck(LEGAL, [200])
     assert decks.check(legal, environment, cards) == []
-    assert decks.representative(legal, cards) == 17  # strongest of the most common series, not the fusion
+    assert decks.representative(legal, cards) == 17  # strongest of the most common series, not the fusion: for a deck without a type
 
 
 @pytest.mark.parametrize("change, word", [
@@ -105,6 +105,44 @@ def test_kinds_of_series(cards, tmp_path):
     assert classify(changed, *[20] * 9) == "Other"
     assert classify(changed, *[21] * 9) == "Nine" and classify(changed, *[21] * 9, *[22] * 6) == "Both"
     assert classify(changed, *[21] * 9, 5) == "Late"
+
+
+def test_a_type_is_shown_with_one_card_whichever_deck_comes(cards, tmp_path):
+    name = lambda text: {"zh": text, "en": text, "ja": text}
+    cards[40] = replace(cards[10], code=40, base=40, series=(0x1009, 9))  # of a part of series 9
+    cards[41] = replace(cards[10], code=41, base=41, series=(11,))
+    (tmp_path / "series.json").write_text(json.dumps({code: [text] * 3 for code, text in (("7", "Seven"), ("9", "Nine"), ("1009", "Part"), ("b", "Eleven"))}))
+    (tmp_path / "icons.json").write_text(json.dumps({  # as tools/build_icons.py leaves it; 404 and 999 are cards that the database does not have
+        "themes": {"ritual": 9, "beasts": 999}, "series": {"9": 200, "b": 404}, "names": {"ritualbeasts": 30, "plainrituals": 29}}))
+
+    def rules(**more):
+        (tmp_path / "themes.json").write_text(json.dumps({"themes": [
+            {"id": "beasts", "name": name("Beasts"), "cards": [5, 6, 101], "need": 2, "series": ["7"]},
+            {"id": "ritual", "name": name("Ritual"), "cards": [8, 9], "need": 1},
+            {"id": "plain", "name": name("Plain"), "series": ["b"], "copies": 3}], **more}))
+        return kinds.Kinds(tmp_path / "themes.json", tmp_path / "changed.json", tmp_path / "series.json", cards)
+
+    plain = rules()
+    icon = lambda rules, *main: rules.classify(deck(main))[2]
+    assert icon(plain, 5, 6, 10) == icon(plain, 6, 101, 12) == 5  # the first core card, whichever of them the deck holds
+    assert icon(plain, 8) == 9  # the card of the deck type of this name elsewhere
+    assert icon(plain, 5, 6, 8) == 30  # and of the two together, in whichever order they are named there
+    assert icon(plain, 8, *[41] * 3) == 29 and icon(plain, 5, 6, *[41] * 3) == 41  # "Plain Rituals" there; else the card of the last theme
+    assert icon(plain, *[10] * 3, *[11] * 3) == icon(plain, *[1] * 3, *[2] * 3) == 30  # a series: its strongest monster, not the deck's
+    assert plain.classify(deck([40] * 5))[0] == "1009" and icon(plain, *[40] * 5) == 200  # a part of a series: the card of the whole
+    assert icon(plain, *[41] * 5) == 41  # the card named for it is not in the database
+    assert plain.classify(deck([200]))[::2] == ("other", kinds.OTHER)
+    before, partner = plain.fingerprint(), (plain.of(deck([8]), "Burn", "Bot"), plain.of(deck([8]), "Renamed", "Bot", "sparring:bot burn"))
+    # a deck of a sparring partner is a type of its own, shown with the card of the type it would have
+    assert partner == (("sparring:bot burn", name("Bot Burn"), 9), ("sparring:bot burn", None, 9))
+    own = rules(icons={"beasts": 6, "beasts+ritual": 8, "7": 12, "other": 3, "plain": 404})
+    assert [icon(own, 5, 6, 10), icon(own, 5, 6, 8), icon(own, *[10] * 6), icon(own, 200), icon(own, *[41] * 5)] == [6, 8, 12, 3, 41]
+    assert own.of(deck([200, 4]), "Odd", "Bot")[2] == 200  # a partner's deck without a type: a card of its own, not the one of all such decks
+    assert own.fingerprint() != before
+    with pytest.raises(decks.Refused):  # an administrator is told of a card that does not exist
+        own.change((tmp_path / "themes.json").read_text())
+    (tmp_path / "icons.json").write_text(json.dumps({"themes": {"ritual": 8}}))
+    assert rules().fingerprint() != before and icon(rules(), 8) == 8  # other cards: the decks are sorted again
 
 
 def test_a_database_without_a_card_of_the_rules_does_not_stop_the_service(cards, tmp_path):

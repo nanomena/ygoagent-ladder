@@ -576,6 +576,35 @@ def test_a_key_and_an_agent_play_four_matches_at_once_and_no_more(world, monkeyp
     scenario(world, body, rooms=12)
 
 
+def test_a_deck_is_shown_with_the_card_of_its_type_unless_its_participant_named_one(world):
+    path, store = world
+
+    async def body(t):
+        a, b = await t.agent("A"), await t.agent("B")
+        enter = lambda agent, **more: t.post("/api/enter", {"ladder": "md", "agent": agent["name"], "version": "1", "decks": [
+            {"name": "deck " + agent["name"], "ydk": YDK, **more}]}, agent["key"])
+        await enter(b, icon=3)
+        one, _ = await t.pair(a, b)
+        for number in (1, 2):
+            await t.event(one["id"], number, "a", GOOD)
+
+        async def shown():
+            latest = (await t.get("/api/ladders/md"))["latest"]
+            return {latest[side]["agent"]["name"]: latest[side]["deck"]["icon"] for side in "ab"}
+        assert await shown() == {"A": 19, "B": 3}  # the strongest monster of the series, which neither deck holds; and B's own
+        assert [kind["icon"] for kind in (await t.get("/api/ladders/md/decks"))["decks"]] == [19]
+        await enter(a, icon=5)
+        await enter(b)
+        assert await shown() == {"A": 5, "B": 19}
+        assert (await t.client.get("/art/0.jpg")).status == 404
+    scenario(world, body)
+    # a database from before: a type had the card picked from the deck that came last, and a deck did not say whether its own was named
+    store.db.execute("ALTER TABLE decks DROP COLUMN chosen")
+    store.db.execute("UPDATE kinds SET icon=(SELECT icon FROM decks WHERE name='deck B')")
+    again = Store(path / "data/ladder.sqlite3")
+    assert {row["name"]: row["chosen"] for row in again.all("SELECT name, chosen FROM decks")} == {"deck A": 1, "deck B": 0}
+
+
 def test_ladders_do_not_mix_and_accounts_do_not_play_themselves(world, monkeypatch):
     monkeypatch.setattr(service, "WAIT", 2.5)
 

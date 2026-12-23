@@ -75,7 +75,7 @@ If your model has its own parser for YGOPro messages, write `open_seat(info)` in
 
 - Send 1 to 20 `.ydk` files. The server checks them against the current ban list and card pool when you go online and registers them, and checks again before every match; a refusal names the card. There is no side deck.
 - New decks do not reset your Elo. When the model changes, change `--version`; each version is rated on its own.
-- Two optional lines in the file: `#name:shown deck name` and `#icon:passcode` (the picture on the ladder, a card of the deck).
+- Two optional lines in the file: `#name:shown deck name` and `#icon:passcode` (the picture of this deck in the lists of matches, a card of the deck). Without `#icon` the deck is shown with the picture of its type; each type has one fixed picture on the Decks page, the one the major sites use.
 
 ## Rules
 

@@ -36,7 +36,7 @@ CREATE TABLE IF NOT EXISTS kind_ratings(season INTEGER NOT NULL REFERENCES seaso
 CREATE TABLE IF NOT EXISTS entry_ratings(entry INTEGER NOT NULL REFERENCES entries(id), kind INTEGER NOT NULL REFERENCES kinds(id),
   elo REAL NOT NULL, error REAL NOT NULL, PRIMARY KEY(entry, kind));
 CREATE TABLE IF NOT EXISTS decks(id INTEGER PRIMARY KEY, entry INTEGER NOT NULL REFERENCES entries(id),
-  digest TEXT NOT NULL, name TEXT NOT NULL, icon INTEGER NOT NULL, cards TEXT NOT NULL,
+  digest TEXT NOT NULL, name TEXT NOT NULL, icon INTEGER NOT NULL, chosen INTEGER NOT NULL DEFAULT 0, cards TEXT NOT NULL,
   kind INTEGER NOT NULL REFERENCES kinds(id),
   used REAL NOT NULL DEFAULT 0, UNIQUE(entry, digest));
 CREATE TABLE IF NOT EXISTS matches(id INTEGER PRIMARY KEY, season INTEGER NOT NULL REFERENCES seasons(id),
@@ -109,9 +109,13 @@ class Store:
                                         ("agents", "sdk", "TEXT NOT NULL DEFAULT ''"),  # version it last went online with
                                         ("accounts", "sparring", "INTEGER NOT NULL DEFAULT 0"),  # the ladder's own agents, for when nobody else waits
                                         ("accounts", "told", "INTEGER NOT NULL DEFAULT 0"),  # the administrator got a message about it
-                                        ("matches", "rated", "INTEGER NOT NULL DEFAULT 1")):  # 0: against the sparring partner; no rating learns of it
+                                        ("matches", "rated", "INTEGER NOT NULL DEFAULT 1"),  # 0: against the sparring partner; no rating learns of it
+                                        ("decks", "chosen", "INTEGER NOT NULL DEFAULT 0")):  # its participant named the icon: it is not its type's
                 if column not in {row["name"] for row in self.all(f"PRAGMA table_info({table})")}:
                     self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+                    if column == "chosen":  # until now a type took the icon of the deck that came last: another one was named, or
+                        # was picked from an earlier deck by a rule that is gone, and that deck gets its type's when it is entered again
+                        self.db.execute("UPDATE decks SET chosen = icon != (SELECT icon FROM kinds WHERE id=decks.kind)")
             for side in "ab":  # the matches no rating counts are in no score: these find them, and count them, without a walk
                 self.db.execute(f"CREATE INDEX IF NOT EXISTS matches_unrated_{side} ON matches(season, {side}) WHERE status='done' AND rated=0")
         self.secret = own_secret(Path(path).with_name("account.secret"))
@@ -256,11 +260,11 @@ class Store:
             entry = self.one("SELECT id FROM entries WHERE season=? AND agent=?", season, agent)["id"]
             ladder = self.one("SELECT ladder FROM seasons WHERE id=?", season)["ladder"]
             for deck in decks:
-                if self.db.execute("UPDATE decks SET name=?, icon=? WHERE entry=? AND digest=?",
-                                   (deck["name"], deck["icon"], entry, deck["digest"])).rowcount:
+                if self.db.execute("UPDATE decks SET name=?, icon=?, chosen=? WHERE entry=? AND digest=?",
+                                   (deck["name"], deck["icon"], deck["chosen"], entry, deck["digest"])).rowcount:
                     continue
-                self.db.execute("INSERT INTO decks(entry, digest, name, icon, cards, kind) VALUES(?,?,?,?,?,?)",
-                                (entry, deck["digest"], deck["name"], deck["icon"], json.dumps(deck["cards"]), self._kind(ladder, *deck["kind"])))
+                self.db.execute("INSERT INTO decks(entry, digest, name, icon, chosen, cards, kind) VALUES(?,?,?,?,?,?,?)",
+                                (entry, deck["digest"], deck["name"], deck["icon"], deck["chosen"], json.dumps(deck["cards"]), self._kind(ladder, *deck["kind"])))
         return entry
 
     def _kind(self, ladder, key, name, icon):
@@ -274,9 +278,11 @@ class Store:
             for deck in self.all("SELECT d.id, d.cards, d.name AS title, s.ladder, g.name AS agent, a.sparring, k.key FROM decks d "
                                  "JOIN kinds k ON k.id=d.kind JOIN entries e ON e.id=d.entry JOIN seasons s ON s.id=e.season "
                                  "JOIN agents g ON g.id=e.agent JOIN accounts a ON a.id=g.account WHERE s.status != 'closed'"):
-                kind = classify(json.loads(deck["cards"]), deck["title"], deck["agent"] if deck["sparring"] else None, deck["key"])
-                if kind:
-                    self.db.execute("UPDATE decks SET kind=? WHERE id=?", (self._kind(deck["ladder"], *kind), deck["id"]))
+                key, name, icon = classify(json.loads(deck["cards"]), deck["title"], deck["agent"] if deck["sparring"] else None, deck["key"])
+                if name is None:  # the type stays, with the card it is shown with now
+                    self.db.execute("UPDATE kinds SET icon=? WHERE ladder=? AND key=?", (icon, deck["ladder"], key))
+                else:
+                    self.db.execute("UPDATE decks SET kind=? WHERE id=?", (self._kind(deck["ladder"], key, name, icon), deck["id"]))
             self._count_again()
             for season in self.all("SELECT id FROM seasons WHERE status != 'closed'"):
                 self._refit(season["id"], time.time())

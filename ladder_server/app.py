@@ -255,10 +255,11 @@ class Ladder:
         deck = decks.parse_ydk(str(item["ydk"]))
         found = decks.check(deck, environment, self.cards)
         kind = self.kinds.of(deck, title, partner) if not found else ("", {}, 0)
-        icon = item.get("icon") or kind[2]
-        if not found and icon not in deck["main"] + deck["extra"]:
+        chosen = item.get("icon")  # the participant's own picture for this deck; a deck without one is shown with its type's
+        if not found and chosen and chosen not in deck["main"] + deck["extra"]:
             found = [("图标要用卡组里的卡", "the icon must be a card of the deck", "アイコンはデッキのカードから選んでください")]
-        return {"digest": decks.digest(deck), "name": title, "icon": icon, "cards": deck, "kind": kind}, found
+        icon = chosen or (0 if found else decks.representative(deck, self.cards))  # its own card also for a deck without a type
+        return {"digest": decks.digest(deck), "name": title, "icon": icon, "chosen": bool(chosen), "cards": deck, "kind": kind}, found
 
     async def check_decks(self, request):
         """Whether decks may play, for anybody: no account is needed and nothing is kept."""
@@ -792,7 +793,8 @@ class Ladder:
 
     def icons(self, ids):
         return {row["id"]: {"kind": row["kind"], "name": json.loads(row["name"]), "title": row["title"], "icon": row["icon"]}
-                for row in self.store.all("SELECT d.id, d.name AS title, d.icon, d.kind, k.name FROM decks d JOIN kinds k ON k.id=d.kind "
+                for row in self.store.all("SELECT d.id, d.name AS title, d.kind, k.name, "
+                                          "CASE WHEN d.chosen OR k.key='other' THEN d.icon ELSE k.icon END AS icon FROM decks d JOIN kinds k ON k.id=d.kind "
                                           "WHERE d.id IN (SELECT value FROM json_each(?))", json.dumps(list(ids)))}
 
     def deck_types(self, season):
@@ -977,7 +979,7 @@ class Ladder:
     async def art(self, request):
         """A deck's icon: one download per card, then served from this machine."""
         code = int(request.match_info["code"])
-        if not self.store.one("SELECT icon FROM decks WHERE icon=? UNION SELECT icon FROM kinds WHERE icon=?", code, code):
+        if not code or not self.store.one("SELECT icon FROM decks WHERE icon=? UNION SELECT icon FROM kinds WHERE icon=?", code, code):
             return error(404, "没有这张卡图", "no such picture", "この画像はありません")
         path = await self.picture(code)
         if not path:
@@ -1006,7 +1008,7 @@ class Ladder:
 
     async def pictures(self):
         """Fetch new icons before anybody looks at them; try each once, later attempts come with the page."""
-        for row in self.store.all("SELECT icon FROM decks UNION SELECT icon FROM kinds"):
+        for row in self.store.all("SELECT d.icon FROM decks d JOIN kinds k ON k.id=d.kind WHERE d.chosen OR k.key='other' UNION SELECT icon FROM kinds"):
             if row["icon"] not in self.art_tried:
                 self.art_tried.add(row["icon"])
                 await self.picture(row["icon"])
