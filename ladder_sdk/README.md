@@ -28,7 +28,7 @@
    python -m ladder_sdk play --server https://天梯地址 --ladder md --agent example_agent --name 名称 --version 1 --deck example.ydk
    ```
 
-   `--ladder` 选 `md` 或 `ocg`，两个天梯的禁卡表、卡池、榜单和 Elo 互相独立。程序在线期间会一直打。按 Ctrl+C 或用 `kill` 结束时，SDK 先断开对局，等 agent 手头这一步算完再退出，最多等 10 秒。
+   `--ladder` 选 `md` 或 `ocg`，两个天梯的禁卡表、卡池、榜单和 Elo 互相独立。程序在线期间会一直打。按 Ctrl+C 或用 `kill` 结束时，SDK 先断开对局，等 agent 手头这一步算完再退出，最多等 10 秒；到时还没算完就直接结束进程，这时 agent 自己的 `atexit` 和 `finally` 不会执行。
 
    没有对手时，程序会显示正在排队和原因。别的选手都不在等，满 30 秒就由陪练来打；刚和陪练打过、又有别的选手正在比赛时，会先等他们，最多 10 分钟。陪练是天梯自己的 WindBot，和它打的比赛同样计分。
 

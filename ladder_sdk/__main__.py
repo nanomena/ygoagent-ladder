@@ -109,53 +109,76 @@ class Left(Exception):
 class Seats:
     """Which slots are in the participant's code, and their matches. Leaving ends the matches and waits for those
     slots: a thread that is still inside a native library, such as the runtime of a model, when Python ends takes the
-    program down with it ("terminate called without an active exception", and a core dump)."""
+    program down with it ("terminate called without an active exception", and a core dump).
 
-    def __init__(self):
-        self.stop, self.lock, self.inside, self.games = threading.Event(), threading.Lock(), set(), {}
+    Nothing here asks a thread whether it has ended. Up to Python 3.12, a Ctrl+C that interrupts Thread.join() marks
+    the thread as ended while it runs on, and every later join() and is_alive() repeats that."""
+
+    def __init__(self, slots):
+        self.stop, self.over, self.games = threading.Event(), threading.Event(), {}
+        self.free = threading.Condition()  # told when a slot comes out of the participant's code
+        self.running = set(slots)
+        self.inside = set(self.running)
+
+    def out(self, slot, ended=False):
+        with self.free:
+            self.inside.discard(slot)
+            if ended:
+                self.running.discard(slot)
+                if not self.running:
+                    self.over.set()
+            self.free.notify_all()
 
     @contextlib.contextmanager
-    def outside(self):
-        """Around waiting for the ladder: a slot that waits there can simply be dropped."""
-        thread = threading.current_thread()
-        with self.lock:
-            self.inside.discard(thread)
+    def outside(self, slot):
+        """Around waiting for the ladder or for a connection: a slot that waits there can simply be dropped."""
+        self.out(slot)
         yield
-        with self.lock:
+        with self.free:
             if self.stop.is_set():
                 raise Left
-            self.inside.add(thread)
+            self.inside.add(slot)
 
     def leave(self):
         """False if a slot is still in the participant's code after LEAVE seconds, or when asked to leave once more."""
-        busy = []
         try:
-            with self.lock:
+            with self.free:
                 self.stop.set()
-                busy += self.inside
-            for game in list(self.games.values()):
-                game.leave()
-            deadline = time.monotonic() + LEAVE
-            for thread in busy:
-                thread.join(max(0, deadline - time.monotonic()))
+                for game in list(self.games.values()):
+                    game.leave()
+                return self.free.wait_for(lambda: not self.inside, LEAVE)
         except KeyboardInterrupt:
-            pass
-        return not any(thread.is_alive() for thread in busy)
+            return False
 
 
 def interrupted(*_signal):
     raise KeyboardInterrupt
 
 
+def quietly(step, *said):
+    """While leaving: the terminal or the pipe that reads the output may be gone already."""
+    try:
+        step(*said)
+    except (OSError, ValueError):
+        pass
+
+
 def run_slot(lobby, args, entry, picker, module, cards, slot, seats):
+    try:
+        play_slot(lobby, args, entry, picker, module, cards, slot, seats)
+    except Left:
+        pass
+    finally:
+        seats.out(slot, ended=True)
+
+
+def play_slot(lobby, args, entry, picker, module, cards, slot, seats):
     from .duel import Match
     failures, last, done, wanted, tell, stop = 0, None, None, picker(), Queue(), seats.stop
     while not stop.is_set():
         try:
-            with seats.outside():
+            with seats.outside(slot):
                 answer = lobby.wait(entry, slot, wanted, done)
-        except Left:
-            return
         except LobbyError as problem:
             log(say(f"天梯拒绝了请求：{problem}", f"the ladder refused: {problem}", f"ラダーに拒否されました：{problem}"))
             stop.set()
@@ -181,7 +204,9 @@ def run_slot(lobby, args, entry, picker, module, cards, slot, seats):
             game = seats.games[slot] = Match(match, module, cards, args.name, finished=finished)
             if stop.is_set():
                 return
-            game.play()
+            game.play(lambda: seats.outside(slot))
+        except Left:
+            raise
         except (OSError, TimeoutError) as problem:
             if stop.is_set():
                 return
@@ -189,11 +214,8 @@ def run_slot(lobby, args, entry, picker, module, cards, slot, seats):
             log(say(f"第 {match['id']} 场连接断开（对手离开或网络中断）：{problem}",
                     f"match {match['id']}: disconnected (the opponent left, or the network failed): {problem}",
                     f"第 {match['id']} マッチの接続が切れました（相手の退出、または通信エラー）：{problem}"))
-            try:
-                with seats.outside():
-                    stop.wait(min(30, 2 ** failures))
-            except Left:
-                return
+            with seats.outside(slot):
+                stop.wait(min(30, 2 ** failures))
             continue
         except Exception:
             traceback.print_exc()
@@ -224,30 +246,32 @@ def play(args):
                 f"SDK {newest} is out, this is {__version__}; you can go on playing. Download: {lobby.url}/files/sdk.zip",
                 f"SDK {newest} が公開されています（使用中は {__version__}）。このまま参加できます。ダウンロード：{lobby.url}/files/sdk.zip"))
     cards = CardPool(lobby.card_database(CACHE))
-    picker, seats = Picker(module, entered["decks"]), Seats()
+    picker = Picker(module, entered["decks"])
     slots = [claim(CACHE / "slots", entered["entry"]) for _ in range(args.parallel)]
-    threads = [threading.Thread(target=run_slot, daemon=True, args=(lobby, args, entered["entry"], picker, module, cards, slot, seats))
-               for slot, _ in slots]
-    seats.inside.update(threads)
-    for thread in threads:
-        thread.start()
+    seats = Seats(slot for slot, _ in slots)
+    for slot, _ in slots:
+        threading.Thread(target=run_slot, daemon=True, args=(lobby, args, entered["entry"], picker, module, cards, slot, seats)).start()
     try:
         signal.signal(signal.SIGTERM, interrupted)  # ended by the system or by kill: leave as after Ctrl+C
     except ValueError:  # play() runs in a thread of somebody's own program
         pass
     try:
-        for thread in threads:
-            while thread.is_alive():
-                thread.join(1)
+        while not seats.over.wait(1):
+            pass
     except KeyboardInterrupt:
-        log(say("已退出。3 分钟内没有重新上线，正在打的比赛会判负。", "stopped; a running match counts as lost unless you are back within 3 minutes.",
-                "終了しました。3 分以内に戻らなければ、進行中のマッチは負けになります。"))
-        if not seats.leave():
-            log(say("agent 这一步还没有算完，不再等它，直接结束进程。", "the agent is still working on its step; ending the program without waiting for it.",
-                    "エージェントの処理がまだ終わっていないため、待たずにプログラムを終了します。"))
-            sys.stdout.flush()
-            sys.stderr.flush()
-            os._exit(0)  # Python would end the thread inside the agent's library, and that can crash
+        left = False
+        try:  # whatever happens here, Python must not end while a slot is in the agent
+            quietly(log, say("已退出。3 分钟内没有重新上线，正在打的比赛会判负。", "stopped; a running match counts as lost unless you are back within 3 minutes.",
+                             "終了しました。3 分以内に戻らなければ、進行中のマッチは負けになります。"))
+            left = seats.leave()
+            if not left:
+                quietly(log, say("agent 这一步还没有算完，不再等它，直接结束进程。", "the agent is still working on its step; ending the program without waiting for it.",
+                                 "エージェントの処理がまだ終わっていないため、待たずにプログラムを終了します。"))
+        finally:
+            if not left:
+                quietly(sys.stdout.flush)
+                quietly(sys.stderr.flush)
+                os._exit(0)  # without Python's own shutdown: it would end the thread inside the agent's library, and that can crash
 
 
 def check(args):

@@ -366,12 +366,15 @@ def test_each_deck_of_a_sparring_partner_is_a_type_of_its_own(world, monkeypatch
         entered = await t.post("/api/enter", {"ladder": "md", "agent": "Bot", "version": "1", "decks": lists}, account["key"])
         kinds = lambda: sorted(json.loads(row["name"])["en"] for row in t.store.all("SELECT k.name FROM decks d JOIN kinds k ON k.id=d.kind"))
         assert kinds() == ["Bot Burn", "Bot Rainbow", "One"]  # the participant has the cards of Burn, and they are "One" there
+        renamed = [{"name": "Fire", "ydk": YDK}]  # the same list under another name, and the agent's name written otherwise
+        await t.post("/api/enter", {"ladder": "md", "agent": "bot", "version": "1", "decks": renamed}, account["key"])
+        assert kinds() == ["Bot Burn", "Bot Rainbow", "One"] and t.store.one("SELECT COUNT(*) AS n FROM kinds WHERE key LIKE 'sparring:%'")["n"] == 2
         bot = {"key": account["key"], "entry": entered["entry"], "deck": entered["decks"][0]["digest"]}
         match = (await t.pair(a, bot))[0]
         for number in (1, 2):
             await t.event(match["id"], number, "a")
         board = await t.get("/api/ladders/md/decks")
-        assert sorted(kind["name"]["zh"] for kind in board["decks"]) == ["Bot Burn", "一"] and len(board["ranks"]) == 2
+        assert {kind["name"]["zh"]: kind["sparring"] for kind in board["decks"]} == {"Bot Burn": True, "一": False} and len(board["ranks"]) == 2
         assert (await t.post("/api/check", {"ladder": "md", "decks": lists[:1]}))["decks"][0]["kind"]["en"] == "One"  # what anybody is told
         t.ladder.sort_decks()  # as after a change of the rules
         assert kinds() == ["Bot Burn", "Bot Rainbow", "One"]
@@ -890,8 +893,12 @@ def test_the_sparring_partner_does_not_keep_participants_apart(world, monkeypatc
 def test_the_name_of_the_sparring_partner_is_kept_free(world):
     async def body(t):
         await t.post("/api/register", {"name": " windbot", "contact": "somebody"}, status=400)
+        await t.post("/api/register", {"name": "WindBot Blackwing", "contact": "somebody"}, status=400)  # the types of its decks are called so
         with pytest.raises(AssertionError):
             await t.agent("WindBot")
+        with pytest.raises(AssertionError):
+            await t.agent("windbot Burn")
+        await t.agent("Windbotter")
     scenario(world, body)
 
 

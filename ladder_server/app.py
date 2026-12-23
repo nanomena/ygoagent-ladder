@@ -21,7 +21,7 @@ from PIL import Image
 from . import decks, notify, pairing, rating, replays, sdk
 from .admin import Admin
 from .decks import Refused
-from .kinds import Kinds
+from .kinds import OWN, Kinds
 from .store import GAMES, Store
 
 LOG = logging.getLogger("ladder")
@@ -151,13 +151,9 @@ class Ladder:
     def set_switch(self, name, on):
         (self.data / name).touch() if on else (self.data / name).unlink(missing_ok=True)
 
-    def kind_of(self, deck, title, partner):
-        """partner: the agent name of a sparring partner, or None for a participant."""
-        return self.kinds.named(partner, title, deck) if partner else self.kinds.classify(deck)
-
     def sort_decks(self):
         """Give the decks of the running seasons their types again, after the rules changed."""
-        self.store.classify_again(self.kind_of)
+        self.store.classify_again(self.kinds.of)
         (self.data / "kinds.sha256").write_text(self.kinds.fingerprint())
 
     # gateway
@@ -194,8 +190,9 @@ class Ladder:
 
     @staticmethod
     def keep_free(name):
-        """The sparring partner's own name; with it taken, the partner could not go online."""
-        if name.casefold() == "windbot":
+        """The sparring partner's own name; with it taken, the partner could not go online. Nor a name that begins
+        with it: the types of the partner's decks are called so."""
+        if name.casefold() == "windbot" or name.casefold().startswith("windbot "):
             raise Refused("WindBot 是陪练的名字，请换一个", "WindBot is the name of the sparring partner, choose another", "WindBot は練習相手の名前です。別の名前にしてください")
 
     async def register(self, request):
@@ -246,7 +243,7 @@ class Ladder:
         title = str(item["name"]).strip()[:24] or "deck"
         deck = decks.parse_ydk(str(item["ydk"]))
         found = decks.check(deck, environment, self.cards)
-        kind = self.kind_of(deck, title, partner) if not found else ("", {}, 0)
+        kind = self.kinds.of(deck, title, partner) if not found else ("", {}, 0)
         icon = item.get("icon") or kind[2]
         if not found and icon not in deck["main"] + deck["extra"]:
             found = [("图标要用卡组里的卡", "the icon must be a card of the deck", "アイコンはデッキのカードから選んでください")]
@@ -671,7 +668,7 @@ class Ladder:
     def deck_types(self, season):
         """The deck types played in a season, with their ratings."""
         return {row["id"]: {"kind": row["id"], "name": json.loads(row["name"]), "icon": row["icon"], "elo": round(row["elo"], 1),
-                            "error": round(Z95 * row["error"], 1)} for row in self.store.all(
+                            "error": round(Z95 * row["error"], 1), "sparring": row["key"].startswith(OWN)} for row in self.store.all(
             "SELECT k.*, r.elo, r.error FROM kind_ratings r JOIN kinds k ON k.id=r.kind WHERE r.season=? ORDER BY r.elo DESC", season)}
 
     def season_or_404(self, request):

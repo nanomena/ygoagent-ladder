@@ -1,5 +1,6 @@
 """Play one ladder match over the YGOPro protocol: one connection, one fresh client per game."""
 
+import contextlib
 import random
 import socket
 import time
@@ -149,11 +150,13 @@ class Match:
             except OSError:
                 pass
 
-    def play(self):
-        """Play until the match ends. Raises if the connection breaks before that."""
+    def play(self, waiting=contextlib.nullcontext):
+        """Play until the match ends. Raises if the connection breaks before that. waiting() is entered around
+        connecting, which leave() cannot end."""
         self.running, self.last_win, self.over = False, None, False
         try:
-            self.client.connect()
+            with waiting():
+                self.client.connect()
             self.stream = self.client.stream
             keep_alive(self.stream.sock)
             deadline = time.monotonic() + JOIN

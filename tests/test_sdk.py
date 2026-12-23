@@ -144,7 +144,9 @@ def test_leaving_waits_for_the_slots_that_are_in_the_agent(monkeypatch):
         def leave(self):
             self.left = True
 
-        def play(self):
+        def play(self, connecting):
+            with connecting():
+                pass
             entered.set()
             assert release.wait(5)  # the agent is at its step
             if self.left:
@@ -156,35 +158,33 @@ def test_leaving_waits_for_the_slots_that_are_in_the_agent(monkeypatch):
             assert gate.wait(5)
             return {"match": {"id": 1, "deck": {"name": "d"}}}
 
-    def slot(seats):
-        thread = threading.Thread(target=command.run_slot, daemon=True, args=(
-            Ladder(), SimpleNamespace(name="x"), 1, lambda: 0, None, None, "s", seats))
-        seats.inside.add(thread)
-        thread.start()
-        return thread
+    def slot():
+        seats = command.Seats(["s"])
+        threading.Thread(target=command.run_slot, daemon=True, args=(
+            Ladder(), SimpleNamespace(name="x"), 1, lambda: 0, None, None, "s", seats)).start()
+        return seats
 
     monkeypatch.setattr(duel, "Match", Game)
     monkeypatch.setattr(command, "LEAVE", 0.3)
     monkeypatch.setattr(command, "log", lambda text: None)
     gate.set()
-    seats = command.Seats()
-    thread = slot(seats)
-    assert entered.wait(5) and not seats.leave() and thread.is_alive()  # Python must not end under the agent
+    seats = slot()
+    assert entered.wait(5) and not seats.leave() and not seats.over.is_set()  # Python must not end under the agent
     release.set()
-    assert seats.leave() and not thread.is_alive() and started == [1] and not seats.games
+    assert seats.leave() and seats.over.wait(5) and started == [1] and not seats.games
     gate.clear()
     waiting.clear()
-    seats = command.Seats()
-    thread = slot(seats)
+    seats = slot()
     assert waiting.wait(5) and seats.leave()  # a slot that waits for the ladder is not waited for,
     gate.set()
-    thread.join(5)
-    assert not thread.is_alive() and started == [1]  # and it does not take up the match it is given then
+    assert seats.over.wait(5) and started == [1]  # and it does not take up the match it is given then
 
 
-@pytest.mark.parametrize("busy, waited_for", [(1.5, True), (60, False)])
-def test_a_program_that_is_ended_leaves_in_order(tmp_path, busy, waited_for):
-    """The agent is at a step when the program is told to end: it is waited for, for LEAVE seconds at most."""
+@pytest.mark.parametrize("busy, deaf, waited_for", [(1.5, False, True), (1.5, True, True), (60, False, False)])
+def test_a_program_that_is_ended_leaves_in_order(tmp_path, busy, deaf, waited_for):
+    """The agent is at a step when the program is told to end: it is waited for, for LEAVE seconds at most, also when
+    nobody reads the output any more (deaf). Run this with every Python the SDK serves: up to 3.12 an interrupted
+    Thread.join() takes the slot for ended."""
     with sqlite3.connect(tmp_path / "cards.cdb") as db:
         db.execute("CREATE TABLE datas(id, alias, setcode, type, level, atk, def, race, attribute)")
         db.execute("CREATE TABLE texts(id, name)")
@@ -213,7 +213,9 @@ def test_a_program_that_is_ended_leaves_in_order(tmp_path, busy, waited_for):
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Ladder)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    (tmp_path / "slow_agent.py").write_text(f"import time\n\n\ndef new_game(info):\n    time.sleep({busy})\n\n\ndef choose(state):\n    return 0\n")
+    (tmp_path / "slow_agent.py").write_text(
+        "import time\nfrom pathlib import Path\n\n\ndef new_game(info):\n"
+        f"    time.sleep({busy})\n    Path(__file__).with_name('stepped').touch()\n\n\ndef choose(state):\n    return 0\n")
     (tmp_path / "key").write_text("key")
     program = subprocess.Popen(
         [sys.executable, "-u", "-m", "ladder_sdk", "play", "--server", f"http://127.0.0.1:{server.server_port}", "--key-file", str(tmp_path / "key"),
@@ -227,16 +229,22 @@ def test_a_program_that_is_ended_leaves_in_order(tmp_path, busy, waited_for):
             assert line, said
             said += line
         time.sleep(0.3)  # now the slot is in new_game
+        if deaf:
+            program.stdout.close()
         started = time.monotonic()
         program.send_signal(signal.SIGTERM)
-        said += program.communicate(timeout=command.LEAVE + 20)[0]
+        if deaf:
+            program.wait(timeout=command.LEAVE + 20)
+        else:
+            said += program.communicate(timeout=command.LEAVE + 20)[0]
         took = time.monotonic() - started
     finally:
         program.kill()
         server.shutdown()
         room.close()
-    assert program.returncode == 0 and "stopped;" in said and "Traceback" not in said, said
-    assert ("without waiting" not in said and busy - 1 < took < busy + 5) if waited_for else ("without waiting" in said and took < command.LEAVE + 8), said
+    assert program.returncode == 0 and (tmp_path / "stepped").exists() == waited_for and "Traceback" not in said, said
+    assert busy - 1 < took < busy + 5 if waited_for else took < command.LEAVE + 8, took
+    assert deaf or ("stopped;" in said and ("without waiting" in said) != waited_for), said
 
 
 def test_a_name_beyond_16_bits_can_be_sent():

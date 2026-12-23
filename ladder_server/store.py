@@ -267,11 +267,12 @@ class Store:
     def classify_again(self, classify):
         """The rules for deck types changed: sort the decks of the running seasons anew and fit those seasons again."""
         with self.transaction():
-            for deck in self.all("SELECT d.id, d.cards, d.name AS title, s.ladder, g.name AS agent, a.sparring FROM decks d "
-                                 "JOIN entries e ON e.id=d.entry JOIN seasons s ON s.id=e.season JOIN agents g ON g.id=e.agent "
-                                 "JOIN accounts a ON a.id=g.account WHERE s.status != 'closed'"):
-                kind = classify(json.loads(deck["cards"]), deck["title"], deck["agent"] if deck["sparring"] else None)
-                self.db.execute("UPDATE decks SET kind=? WHERE id=?", (self._kind(deck["ladder"], *kind), deck["id"]))
+            for deck in self.all("SELECT d.id, d.cards, d.name AS title, s.ladder, g.name AS agent, a.sparring, k.key FROM decks d "
+                                 "JOIN kinds k ON k.id=d.kind JOIN entries e ON e.id=d.entry JOIN seasons s ON s.id=e.season "
+                                 "JOIN agents g ON g.id=e.agent JOIN accounts a ON a.id=g.account WHERE s.status != 'closed'"):
+                kind = classify(json.loads(deck["cards"]), deck["title"], deck["agent"] if deck["sparring"] else None, deck["key"])
+                if kind:
+                    self.db.execute("UPDATE decks SET kind=? WHERE id=?", (self._kind(deck["ladder"], *kind), deck["id"]))
             self._count_again()
             for season in self.all("SELECT id FROM seasons WHERE status != 'closed'"):
                 self._refit(season["id"], time.time())

@@ -23,6 +23,7 @@ LANGUAGES = ("zh", "en", "ja")
 JOIN = {"zh": "", "en": " + ", "ja": "・"}
 MAIN, ALSO = 5, 8  # cards of a series that make it the deck's theme, or a further one
 MOST = 3  # themes in a type
+OWN = "sparring:"  # the key of a type that is one deck of a sparring partner
 
 
 class Kinds:
@@ -127,8 +128,14 @@ class Kinds:
         return "+".join(key for _, key, _, _ in found), {
             language: JOIN[language].join(name[language] for _, _, name, _ in found) for language in LANGUAGES}, icon
 
-    def named(self, owner, title, deck):
-        """The type of a deck of a sparring partner: one of its own, called as the partner calls the deck. Its lists
-        are fixed, so each is ranked by itself, and none of them counts into a type that participants build."""
-        name = f"{owner} {title}"
-        return "sparring:" + name, dict.fromkeys(LANGUAGES, name), self.classify(deck)[2]
+    def of(self, deck, title="", partner=None, now=""):
+        """The type of a deck that is entered, or sorted again when it has the type with the key now; None to keep that.
+        partner: the agent name of a sparring partner, for a deck of one. Such a deck is a type of its own, called as
+        the partner called it when it first brought it: its lists are fixed, so each is ranked by itself, and none of
+        them counts into a type that participants build. A list that is renamed later stays where its games are."""
+        if not partner:
+            return self.classify(deck)
+        if now.startswith(OWN):
+            return None
+        name = f"{partner} {title}"
+        return OWN + name.casefold(), dict.fromkeys(LANGUAGES, name), self.classify(deck)[2]
