@@ -284,14 +284,46 @@ def test_a_slot_that_left_gets_no_match(world):
             t.gateway.slow.set()
             answers = [answer["match"] for answer in await asyncio.gather(*asked[:1 + back])]
             assert matches()[1 + back] == outcome and [bool(answer) for answer in answers] == [back] * (1 + back)
-        slot = next(slot for slot, number in t.ladder.told.items() if number == answers[1]["id"])
+        row = t.store.match(answers[1]["id"])
+        slot = row["slot_a"] if row["a"] == c["entry"] else row["slot_b"]
+        assert t.ladder.told[slot] == row["id"]
         await leave(c)  # it was told: the match stands, and who does not come loses it
         await t.ladder.watch()
         assert matches()[2] == ("playing", None) and (await t.wait(b))["match"]["id"] == answers[0]["id"]
         del t.ladder.told[slot]
         t.ladder.leaving.add(slot)  # dropped in the moment between the room and the answer
+        assert not any(entry["id"] == b["entry"] for entry, *_ in t.ladder.queue_now().values())
         await t.ladder.watch()
         assert matches()[2] == ("void", "left") and not t.ladder.leaving
+        assert any(entry["id"] == b["entry"] for entry, *_ in t.ladder.queue_now().values())  # B was told, and has not waited for nothing
+        t.ladder.leaving.update(("one slot", "another slot"))  # two that were dropped at once
+        seen, withdraw = [], t.ladder.withdraw
+
+        async def withdraw_one(name, forget=False):
+            seen.append(name)
+            t.ladder.leaving.clear()  # the second asks again while the first is withdrawn, as wait() notes for a slot that is here
+        t.ladder.withdraw = withdraw_one
+        await t.ladder.watch()
+        assert len(seen) == 1
+        t.ladder.withdraw = withdraw
+        # a program that is gone before its request to leave is through: all of its slots leave all the same
+        t.ladder.set_switch("PAUSE", True)
+        asked = [asyncio.create_task(t.post("/api/wait", {"entry": a["entry"], "slot": name, "deck": a["deck"]}, a["key"])) for name in ("s", "s2")]
+        await until(lambda: len(t.ladder.waiting) == 2)
+        held = asyncio.Event()
+
+        async def depart_slowly(slots, depart=t.ladder.depart):
+            await held.wait()
+            await depart(slots)
+        t.ladder.depart = depart_slowly
+        going = asyncio.create_task(t.post("/api/leave", {"slots": ["s", "s2"]}, a["key"]))
+        await until(lambda: t.ladder.departing)
+        going.cancel()
+        await asyncio.sleep(0.2)
+        held.set()
+        await until(lambda: not t.ladder.waiting and not t.ladder.departing)
+        assert [answer["match"] for answer in await asyncio.gather(*asked)] == [None, None]
+        t.ladder.set_switch("PAUSE", False)
         await t.post("/api/leave", {"slots": "s"}, a["key"], status=400)
         await t.post("/api/leave", {"slots": ["s"]}, "no key", status=401)
     scenario(world, body)

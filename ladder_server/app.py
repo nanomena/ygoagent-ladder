@@ -142,6 +142,8 @@ class Ladder:
         self.told = {}  # slot: the match it was last given; from then on the match counts for it
         self.asking = {}  # slot: how many of its requests are waiting now
         self.leaving = set()  # slots that left before they were told the match that was being made for them
+        self.places = {}  # match that is being played: where its two slots were in the queue, for the one whose opponent leaves
+        self.departing = set()  # requests to leave that are still being carried out
         self.wishes = {}  # slot in the queue: "never" or "only", if it asked for no sparring partner or for nobody else
         self.tables = {}  # (season, ranking): (when, answer)
         self.admin = Admin(self, config["admin_key"])
@@ -371,7 +373,14 @@ class Ladder:
         if match is True:
             self.leaving.add(slot)  # start() looks at it once the room is there
         elif match:
+            self.requeue(match["id"], slot)
             await self.void(match, "left")
+
+    def requeue(self, match, but):
+        """The match is void because the slot `but` left: the other slot of it has not waited for nothing."""
+        for slot, place in self.places.pop(match, {}).items():
+            if place and slot != but and slot not in self.leaving:
+                self.queued[slot] = (*place[:2], time.time())
 
     async def leave(self, request):
         """The agent's program is ending. Its slots leave the queue at once, not only when they are missed."""
@@ -379,9 +388,15 @@ class Ladder:
         slots = (await request.json())["slots"]
         if not isinstance(slots, list) or len(slots) > 64:
             raise Refused("请提交不超过 64 个席位", "send at most 64 slots", "スロットは 64 個までです")
-        for name in slots:
-            await self.withdraw(f"{account['id']}:{str(name)[:64]}", forget=True)
+        task = asyncio.ensure_future(self.depart([f"{account['id']}:{str(name)[:64]}" for name in slots]))
+        self.departing.add(task)
+        task.add_done_callback(self.departing.discard)
+        await asyncio.shield(task)  # the program may be gone before the rooms are closed: all of its slots leave all the same
         return web.json_response({"left": len(slots)})
+
+    async def depart(self, slots):
+        for slot in slots:
+            await self.withdraw(slot, forget=True)
 
     def seen_waiting(self, slot, entry, since):
         self.queued = self.queue_now() | {slot: (entry, since, time.time())}
@@ -485,17 +500,15 @@ class Ladder:
                                          slots[0], slots[1], seeds, self.engine, rated=not any(entry["sparring"] for entry, *_ in people))
         if number is None:  # the season was closed meanwhile
             return False
-        places = {}
+        self.places[number] = {}
         for slot in slots:
             self.opening[slot] = self.waiting.pop(slot)[3]
-            places[slot] = self.queued.pop(slot, None)
+            self.places[number][slot] = self.queued.pop(slot, None)
         try:
             opened = await self.open_room(season, number, people, chosen, seeds)
             if opened and self.leaving.intersection(slots):  # one of them left meanwhile, and neither has been told
+                self.requeue(number, None)
                 await self.void(self.store.match(number), "left")
-                for slot, place in places.items():  # the other has not waited for nothing
-                    if place and slot not in self.leaving:
-                        self.queued[slot] = (*place[:2], time.time())
             elif opened:
                 for slot, (other, *_) in zip(slots, reversed(people)):
                     self.sparred.pop(slot, None)
@@ -623,11 +636,13 @@ class Ladder:
         """Faults void a match, and so do two no-shows; an agent that alone fails to come, to hand in its deck or to
         come back loses. While this service was down nobody could come back, so no time counts from before its start."""
         for slot in [slot for slot in self.leaving if slot not in self.opening]:  # dropped just when its room was there
-            self.leaving.discard(slot)
-            await self.withdraw(slot)
+            if slot in self.leaving and slot not in self.opening:  # still: it may have asked again while another was withdrawn
+                self.leaving.discard(slot)
+                await self.withdraw(slot)
         now, playing = time.time(), self.store.playing()
         running = {match["id"] for match in playing}
         self.told = {slot: number for slot, number in self.told.items() if number in running}
+        self.places = {number: places for number, places in self.places.items() if number in running}
         for match in playing:
             age = now - max(match["created"], self.born)
             if not match["session"]:
