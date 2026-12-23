@@ -142,10 +142,14 @@ def test_a_type_is_shown_with_one_card_whichever_deck_comes(cards, tmp_path):
     assert own.of(deck([200, 4]), "Odd", "Bot")[2] == 200  # a partner's deck without a type: a card of its own, not the one of all such decks
     loose = rules(icons={"ritual + beasts": 8, "07": 12, "B": 7})  # keys as a type's key writes them: themes in order, series without zeros
     assert [icon(loose, 5, 6, 8), icon(loose, *[10] * 6), icon(loose, *[41] * 5)] == [8, 12, 41]  # Plain is a theme: the series' card is not its own
-    for wrong in ({"nothing": 8}, {"beasts+zz": 8}, {"c": 8}):  # no theme, no number, no series that has a name
-        assert icon(rules(icons=wrong), 5, 6, 10) == 5  # at the start such a line is left out
-        with pytest.raises(decks.Refused):
+    # no theme, no number, no series that has a name; no key of a type; no card
+    for wrong in ({"nothing": 8}, {"beasts+zz": 8}, {"c": 8}, {"other+7": 8}, {"beasts+beasts": 8}, {"beasts": None}, {"beasts": [8]}, {"beasts": "x"}, {"beasts": True}, [8]):
+        loaded = rules(icons=wrong, ignore=["9"])
+        assert icon(loaded, 5, 6, 10) == 5 and loaded.ignore == {9}  # at the start such a line is left out, and the rest of the file is used
+        with pytest.raises(decks.Refused) as told:
             rules().change(json.dumps({"themes": [{"id": "beasts", "name": name("Beasts"), "cards": [5, 6], "need": 2}], "icons": wrong}))
+        assert "icons" in told.value.text["en"] and "invalid literal" not in told.value.text["en"]  # says which line, not how it was read
+    assert icon(rules(icons={"beasts": "6"}), 5, 6, 10) == 6  # a card as text is the card
     with pytest.raises(decks.Refused):  # an administrator is told of a card that does not exist
         own.change(json.dumps({"themes": [{"id": "beasts", "name": name("Beasts"), "cards": [5, 6], "need": 2}], "icons": {"beasts": 404}}))
     (tmp_path / "icons.json").write_text(json.dumps({"themes": {"ritual": 8}}))
@@ -153,8 +157,12 @@ def test_a_type_is_shown_with_one_card_whichever_deck_comes(cards, tmp_path):
     (tmp_path / "icons.json").write_text("not json")
     assert icon(rules(), 8) == 8 and icon(rules(), 5, 6, 10) == 5  # the rules alone: the first core cards
     (tmp_path / "changed.json").unlink(missing_ok=True)
-    with pytest.raises(decks.Refused):  # a theme that nothing could ever show
-        rules(themes=[{"id": "odd", "name": name("Odd"), "need": -1}])
+    for never in ({"id": "odd", "name": name("Odd"), "need": -1},  # a theme that nothing could ever show
+                  {"id": "odd", "name": name("Odd"), "cards": [5], "need": -1, "series": ["7"], "copies": 3},  # and ones that every deck would be
+                  {"id": "odd", "name": name("Odd"), "cards": [5], "need": 1, "series": ["7"], "copies": -1},
+                  {"id": "other", "name": name("Odd"), "cards": [5], "need": 1}):  # the key of the decks without a type
+        with pytest.raises(decks.Refused):
+            plain.change(json.dumps({"themes": [never]}))
 
 
 def test_a_database_without_a_card_of_the_rules_does_not_stop_the_service(cards, tmp_path):

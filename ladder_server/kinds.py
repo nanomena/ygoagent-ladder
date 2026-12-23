@@ -88,27 +88,42 @@ class Kinds:
                 "series": [int(code, 16) for code in theme.get("series", ())], "copies": int(theme.get("copies", 0)),
                 "without": set(theme.get("without", ())), "last": bool(theme.get("last")),
             } for theme in rules["themes"]]
-            if len({theme["id"] for theme in themes}) < len(themes) or any("+" in theme["id"] for theme in themes):
-                raise ValueError("ids must differ and hold no +")
+            if len({theme["id"] for theme in themes}) < len(themes) or any("+" in theme["id"] or theme["id"] == "other" for theme in themes):
+                raise ValueError('ids must differ, hold no + and not be "other"')
             if any(not (theme["need"] > 0 and raw.get("cards")) and not (theme["copies"] > 0 and theme["series"]) for theme, raw in zip(themes, rules["themes"])):
                 raise ValueError("a theme needs cards with need, or series with copies")
+            if any(theme["need"] < 0 or theme["copies"] < 0 for theme in themes):  # such a number would let every deck in
+                raise ValueError("need and copies cannot be below 0")
             ranks, known = {theme["id"]: rank for rank, theme in enumerate(themes)}, self.series | names
+
+            def number(value, base=10):  # None for what is no whole number
+                try:
+                    return int(value, base) if isinstance(value, str) else value if type(value) is int else None
+                except ValueError:
+                    return None
 
             def part(text):  # of a key of "icons": a theme, or a series by its number as a type's key writes it
                 if text in ranks or text == "other":
                     return ranks.get(text, -1), text
-                series = int(text, 16)
+                series = number(text, 16)
                 if series not in known:
-                    raise ValueError(f"icons: {text} is neither a theme nor a series")
+                    raise ValueError(f'icons: "{text}" is neither the id of a theme nor the number of a series')
                 return len(themes) + series, f"{series:x}"
 
-            icons = {}
-            for key, code in rules.get("icons", {}).items():
+            icons, given = {}, rules.get("icons", {})
+            if not isinstance(given, dict):
+                if strict:
+                    raise ValueError('"icons" is a table: the key of a type, and the card shown for it')
+                LOG.error('the deck types\' "icons" is no table and is left out')
+                given = {}
+            for key, code in given.items():
                 try:
                     parts = sorted(part(text.strip()) for text in str(key).split("+"))  # in the order of a type's key
-                    if int(code) not in self.cards:
-                        raise ValueError(f"icons: the database has no card {code}")
-                    icons["+".join(text for _, text in parts)] = int(code)
+                    if len({text for _, text in parts}) < len(parts) or len(parts) > 1 and parts[0][1] == "other":
+                        raise ValueError(f'icons: "{key}" is the key of no type: a theme or series twice, or "other" with another')
+                    if number(code) not in self.cards:
+                        raise ValueError(f"icons: the database has no card {code!r}, named for {key}")
+                    icons["+".join(text for _, text in parts)] = number(code)
                 except ValueError:
                     if strict:
                         raise
