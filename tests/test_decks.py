@@ -111,6 +111,7 @@ def test_a_type_is_shown_with_one_card_whichever_deck_comes(cards, tmp_path):
     name = lambda text: {"zh": text, "en": text, "ja": text}
     cards[40] = replace(cards[10], code=40, base=40, series=(0x1009, 9))  # of a part of series 9
     cards[41] = replace(cards[10], code=41, base=41, series=(11,))
+    cards[42] = replace(cards[10], code=42, base=42, series=(11,), type=decks.MONSTER | decks.TOKEN, attack=9999)  # no card of a deck
     (tmp_path / "series.json").write_text(json.dumps({code: [text] * 3 for code, text in (("7", "Seven"), ("9", "Nine"), ("1009", "Part"), ("b", "Eleven"))}))
     (tmp_path / "icons.json").write_text(json.dumps({  # as tools/build_icons.py leaves it; 404 and 999 are cards that the database does not have
         "themes": {"ritual": 9, "beasts": 999}, "series": {"9": 200, "b": 404}, "names": {"ritualbeasts": 30, "plainrituals": 29}}))
@@ -136,13 +137,24 @@ def test_a_type_is_shown_with_one_card_whichever_deck_comes(cards, tmp_path):
     # a deck of a sparring partner is a type of its own, shown with the card of the type it would have
     assert partner == (("sparring:bot burn", name("Bot Burn"), 9), ("sparring:bot burn", None, 9))
     own = rules(icons={"beasts": 6, "beasts+ritual": 8, "7": 12, "other": 3, "plain": 404})
+    assert own.fingerprint() != before
     assert [icon(own, 5, 6, 10), icon(own, 5, 6, 8), icon(own, *[10] * 6), icon(own, 200), icon(own, *[41] * 5)] == [6, 8, 12, 3, 41]
     assert own.of(deck([200, 4]), "Odd", "Bot")[2] == 200  # a partner's deck without a type: a card of its own, not the one of all such decks
-    assert own.fingerprint() != before
+    loose = rules(icons={"ritual + beasts": 8, "07": 12, "B": 7})  # keys as a type's key writes them: themes in order, series without zeros
+    assert [icon(loose, 5, 6, 8), icon(loose, *[10] * 6), icon(loose, *[41] * 5)] == [8, 12, 41]  # Plain is a theme: the series' card is not its own
+    for wrong in ({"nothing": 8}, {"beasts+zz": 8}, {"c": 8}):  # no theme, no number, no series that has a name
+        assert icon(rules(icons=wrong), 5, 6, 10) == 5  # at the start such a line is left out
+        with pytest.raises(decks.Refused):
+            rules().change(json.dumps({"themes": [{"id": "beasts", "name": name("Beasts"), "cards": [5, 6], "need": 2}], "icons": wrong}))
     with pytest.raises(decks.Refused):  # an administrator is told of a card that does not exist
-        own.change((tmp_path / "themes.json").read_text())
+        own.change(json.dumps({"themes": [{"id": "beasts", "name": name("Beasts"), "cards": [5, 6], "need": 2}], "icons": {"beasts": 404}}))
     (tmp_path / "icons.json").write_text(json.dumps({"themes": {"ritual": 8}}))
     assert rules().fingerprint() != before and icon(rules(), 8) == 8  # other cards: the decks are sorted again
+    (tmp_path / "icons.json").write_text("not json")
+    assert icon(rules(), 8) == 8 and icon(rules(), 5, 6, 10) == 5  # the rules alone: the first core cards
+    (tmp_path / "changed.json").unlink(missing_ok=True)
+    with pytest.raises(decks.Refused):  # a theme that nothing could ever show
+        rules(themes=[{"id": "odd", "name": name("Odd"), "need": -1}])
 
 
 def test_a_database_without_a_card_of_the_rules_does_not_stop_the_service(cards, tmp_path):

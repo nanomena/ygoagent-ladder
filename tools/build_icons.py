@@ -38,10 +38,10 @@ def plain(name):
 
 
 def forms(name):
-    """A name as it may be written: with or without the plural, or a "The" before it."""
+    """A name as it may be written, the likeliest first: as it is, without a "The" before it, in the plural, in the singular."""
     one = plain(name)
     one = one[3:] if name.casefold().startswith("the ") else one
-    return {one, one + "s", one[:-1] if one.endswith("s") else one}
+    return list(dict.fromkeys((plain(name), one, one + "s", one[:-1] if one.endswith("s") else one)))
 
 
 def main():
@@ -50,6 +50,8 @@ def main():
     parser.add_argument("--out", type=Path, default=ROOT / "kinds/icons.json")
     args = parser.parse_args()
     types = [kind for kind in get("/deck-types?limit=0&fields=name,card") if kind.get("card")]
+    if len(types) < 100:  # an empty or cut answer must not become the file
+        raise SystemExit(f"only {len(types)} deck types came back; nothing written")
     wanted, codes = sorted({kind["card"] for kind in types}), {}
     for start in range(0, len(wanted), 40):
         query = urllib.parse.quote(",".join(wanted[start:start + 40]), safe=",")

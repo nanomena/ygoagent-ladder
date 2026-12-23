@@ -595,7 +595,10 @@ def test_the_time_a_slot_was_kept_by_the_limit_is_not_time_without_an_opponent(w
     async def body(t):
         h, q, bot = await t.agent("H"), await t.agent("Q"), await t.agent("Bot")
         t.store.db.execute("UPDATE accounts SET sparring=1 WHERE name='acc Bot'")
-        one, _ = await t.pair(h, q)
+        for _ in range(5):  # a wait here is as short as the pause between two rounds of pairing
+            one, _ = await t.pair(h, q)
+            if one:
+                break
         both = lambda: asyncio.gather(t.wait(h, "y"), t.wait(bot, "b"))
         for _ in range(4):  # longer than a slot waits for a participant before it takes the partner
             kept, partner = await both()

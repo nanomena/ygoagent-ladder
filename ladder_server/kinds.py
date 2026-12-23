@@ -20,7 +20,7 @@ from pathlib import Path
 import re
 import unicodedata
 
-from .decks import MONSTER, Refused, representative
+from .decks import MONSTER, TOKEN, Refused, representative
 
 LOG = logging.getLogger("ladder")
 LANGUAGES = ("zh", "en", "ja")
@@ -38,8 +38,12 @@ class Kinds:
         self.series = {int(code, 16): dict(zip(LANGUAGES, (unicodedata.normalize("NFKC", name) for name in names)))
                        for code, names in json.loads(Path(series).read_text(encoding="utf-8")).items()}
         self.pictures = self.default.with_name("icons.json")  # made by tools/build_icons.py
-        shown = json.loads(self.pictures.read_text(encoding="utf-8")) if self.pictures.exists() else {}
-        self.shown = {part: {key: int(code) for key, code in shown.get(part, {}).items() if int(code) in cards} for part in ("themes", "series", "names")}
+        try:
+            shown = json.loads(self.pictures.read_text(encoding="utf-8")) if self.pictures.exists() else {}
+            self.shown = {part: {key: int(code) for key, code in shown.get(part, {}).items() if int(code) in cards} for part in ("themes", "series", "names")}
+        except (ValueError, TypeError, AttributeError):  # the types then go by the rules alone
+            LOG.exception("icons.json cannot be read")
+            self.shown = {"themes": {}, "series": {}, "names": {}}
         self.strongest = {}
         try:
             self.use(self.text(), strict=False)
@@ -86,13 +90,30 @@ class Kinds:
             } for theme in rules["themes"]]
             if len({theme["id"] for theme in themes}) < len(themes) or any("+" in theme["id"] for theme in themes):
                 raise ValueError("ids must differ and hold no +")
-            if any(not theme["need"] and not (theme["copies"] and theme["series"]) for theme in themes):
+            if any(not (theme["need"] > 0 and raw.get("cards")) and not (theme["copies"] > 0 and theme["series"]) for theme, raw in zip(themes, rules["themes"])):
                 raise ValueError("a theme needs cards with need, or series with copies")
-            icons = {str(key): int(code) for key, code in rules.get("icons", {}).items()}
-            if strict and (missing := sorted(set(icons.values()) - self.cards.keys())):
-                raise ValueError(f"icons name cards that the database does not have: {missing}")
-            self.themes, self.ignore, self.engines, self.names = themes, ignore, engines, self.series | names
-            self.icons = {key: code for key, code in icons.items() if code in self.cards}
+            ranks, known = {theme["id"]: rank for rank, theme in enumerate(themes)}, self.series | names
+
+            def part(text):  # of a key of "icons": a theme, or a series by its number as a type's key writes it
+                if text in ranks or text == "other":
+                    return ranks.get(text, -1), text
+                series = int(text, 16)
+                if series not in known:
+                    raise ValueError(f"icons: {text} is neither a theme nor a series")
+                return len(themes) + series, f"{series:x}"
+
+            icons = {}
+            for key, code in rules.get("icons", {}).items():
+                try:
+                    parts = sorted(part(text.strip()) for text in str(key).split("+"))  # in the order of a type's key
+                    if int(code) not in self.cards:
+                        raise ValueError(f"icons: the database has no card {code}")
+                    icons["+".join(text for _, text in parts)] = int(code)
+                except ValueError:
+                    if strict:
+                        raise
+                    LOG.error("the deck types' icons: %s cannot be used", key)
+            self.themes, self.ignore, self.engines, self.names, self.icons = themes, ignore, engines, known, icons
         except (ValueError, KeyError, TypeError, AttributeError) as problem:
             text = f"{type(problem).__name__}: {problem}"
             raise Refused("核心卡表格式不对：" + text, "the themes are not valid: " + text, "テーマの形式が正しくありません：" + text)
@@ -117,7 +138,7 @@ class Kinds:
         if rank >= len(self.themes):
             return self.by_series(int(key, 16))
         theme = self.themes[rank]
-        return self.shown["themes"].get(key) or (theme["cards"][0] if theme["cards"] else self.by_series(theme["series"][0]))
+        return self.shown["themes"].get(key) or (theme["cards"][0] if theme["cards"] else self.by_series(theme["series"][0]) if theme["series"] else OTHER)
 
     def by_series(self, series):
         """The card of a series: its own at Master Duel Meta, or that of the series it is a part of, else its strongest monster."""
@@ -125,7 +146,7 @@ class Kinds:
             if code := self.shown["series"].get(f"{one:x}"):
                 return code
         if series not in self.strongest:
-            members = [card for card in self.cards.values() if series in card.series]
+            members = [card for card in self.cards.values() if series in card.series and not card.type & TOKEN]
             monsters = [card for card in members if card.type & MONSTER] or members
             self.strongest[series] = max(monsters, key=lambda card: (card.attack, -card.code)).base if monsters else OTHER
         return self.strongest[series]
