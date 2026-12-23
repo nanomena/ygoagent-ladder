@@ -126,3 +126,9 @@ class Kinds:
         found.sort()
         return "+".join(key for _, key, _, _ in found), {
             language: JOIN[language].join(name[language] for _, _, name, _ in found) for language in LANGUAGES}, icon
+
+    def named(self, owner, title, deck):
+        """The type of a deck of a sparring partner: one of its own, called as the partner calls the deck. Its lists
+        are fixed, so each is ranked by itself, and none of them counts into a type that participants build."""
+        name = f"{owner} {title}"
+        return "sparring:" + name, dict.fromkeys(LANGUAGES, name), self.classify(deck)[2]

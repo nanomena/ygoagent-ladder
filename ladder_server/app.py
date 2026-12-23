@@ -151,9 +151,13 @@ class Ladder:
     def set_switch(self, name, on):
         (self.data / name).touch() if on else (self.data / name).unlink(missing_ok=True)
 
+    def kind_of(self, deck, title, partner):
+        """partner: the agent name of a sparring partner, or None for a participant."""
+        return self.kinds.named(partner, title, deck) if partner else self.kinds.classify(deck)
+
     def sort_decks(self):
         """Give the decks of the running seasons their types again, after the rules changed."""
-        self.store.classify_again(self.kinds.classify)
+        self.store.classify_again(self.kind_of)
         (self.data / "kinds.sha256").write_text(self.kinds.fingerprint())
 
     # gateway
@@ -222,7 +226,7 @@ class Ladder:
         self.count_decks(body)
         registered, problems = [], []
         for item in body["decks"]:
-            deck, found = self.read_deck(item, environment)
+            deck, found = self.read_deck(item, environment, name if account["sparring"] else None)
             problems += [tuple(f"{deck['name']}: {text}" for text in problem) for problem in found]
             registered.append(deck)
         if problems:
@@ -237,12 +241,12 @@ class Ladder:
         if not isinstance(body["decks"], list) or not 1 <= len(body["decks"]) <= 20:
             raise Refused("请提交 1 到 20 副卡组", "send 1 to 20 decks", "デッキは 1～20 個送ってください")
 
-    def read_deck(self, item, environment):
+    def read_deck(self, item, environment, partner=None):
         """A deck as it is registered, and what is wrong with it."""
         title = str(item["name"]).strip()[:24] or "deck"
         deck = decks.parse_ydk(str(item["ydk"]))
         found = decks.check(deck, environment, self.cards)
-        kind = self.kinds.classify(deck) if not found else ("", {}, 0)
+        kind = self.kind_of(deck, title, partner) if not found else ("", {}, 0)
         icon = item.get("icon") or kind[2]
         if not found and icon not in deck["main"] + deck["extra"]:
             found = [("图标要用卡组里的卡", "the icon must be a card of the deck", "アイコンはデッキのカードから選んでください")]

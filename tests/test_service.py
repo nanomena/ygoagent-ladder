@@ -354,6 +354,30 @@ def test_deck_types_follow_the_rules_and_change_with_them(world):
     scenario(world, body)
 
 
+def test_each_deck_of_a_sparring_partner_is_a_type_of_its_own(world, monkeypatch):
+    monkeypatch.setattr(service, "WAIT", 1.5)
+    monkeypatch.setattr(pairing, "PATIENCE", 0)
+
+    async def body(t):
+        a = await t.agent("A")
+        account = await t.post("/api/register", {"name": "acc Bot", "contact": "the ladder"})
+        t.store.set_account(account["id"], status="active", sparring=1)
+        lists = [{"name": "Burn", "ydk": YDK}, {"name": "Rainbow", "ydk": YDK.replace("13\n13\n13", "16\n16\n16")}]
+        entered = await t.post("/api/enter", {"ladder": "md", "agent": "Bot", "version": "1", "decks": lists}, account["key"])
+        kinds = lambda: sorted(json.loads(row["name"])["en"] for row in t.store.all("SELECT k.name FROM decks d JOIN kinds k ON k.id=d.kind"))
+        assert kinds() == ["Bot Burn", "Bot Rainbow", "One"]  # the participant has the cards of Burn, and they are "One" there
+        bot = {"key": account["key"], "entry": entered["entry"], "deck": entered["decks"][0]["digest"]}
+        match = (await t.pair(a, bot))[0]
+        for number in (1, 2):
+            await t.event(match["id"], number, "a")
+        board = await t.get("/api/ladders/md/decks")
+        assert sorted(kind["name"]["zh"] for kind in board["decks"]) == ["Bot Burn", "一"] and len(board["ranks"]) == 2
+        assert (await t.post("/api/check", {"ladder": "md", "decks": lists[:1]}))["decks"][0]["kind"]["en"] == "One"  # what anybody is told
+        t.ladder.sort_decks()  # as after a change of the rules
+        assert kinds() == ["Bot Burn", "Bot Rainbow", "One"]
+    scenario(world, body)
+
+
 def test_the_scores_are_the_games_added_up(world, monkeypatch):
     async def body(t):
         people = [await t.agent(name) for name in "ABC"]
