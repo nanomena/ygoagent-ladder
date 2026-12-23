@@ -27,7 +27,8 @@ LONGEST = 3 * 3600
 LOOK = 600  # seconds until the server is asked again whether its card database changed
 FRESH = 300  # and for how long its answer about the decks is used
 REACHED = 60  # and for how long a duel port that answered counts as within reach
-SHORTEST = 5  # seconds; a WindBot that ends sooner has not played: it ends with 0 also when the room turns it away
+SHORTEST = 3  # seconds; a WindBot that ends sooner has not played: it ends with 0 also when the room turns it away.
+#               Turned away, it is gone in half a second; no match of two games, however it goes, is over in less than 4
 
 
 def log(text):
@@ -145,7 +146,7 @@ def seat(args, cards, legal, room, ladder, slot):
             entry = None
             legal.forget(ladder)
             time.sleep(60)
-        except OSError as problem:
+        except Exception as problem:  # the network, or an answer that cannot be read: nobody would miss a slot that ended
             log(f"{ladder} {slot}: {problem!r}")
             time.sleep(30)
 

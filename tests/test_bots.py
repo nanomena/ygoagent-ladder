@@ -43,7 +43,7 @@ def test_a_match_is_told_in_a_file_of_its_own(tmp_path, capsys, monkeypatch):
     assert partner.play(args, cards, match | {"deck": match["deck"] | {"name": "Black"}}, ["Blackwing", "Burn"])  # the ladder cut the name short
     assert json.loads((tmp_path / "seen.json").read_text())["Deck"] == "Blackwing"
     assert partner.play(args, cards, match, ["BlackwingX", "Blackwing"]) and json.loads((tmp_path / "seen.json").read_text())["Deck"] == "Blackwing"
-    monkeypatch.setattr(partner, "SHORTEST", 5)
+    monkeypatch.undo()
     assert not partner.play(args, cards, match)  # so soon, the room turned it away: WindBot ends with 0 then, too
     monkeypatch.setattr(partner, "SHORTEST", 0)
     (tmp_path / "stand_in.py").write_text(STAND_IN.replace('== 1)', '> 0)'))
@@ -59,8 +59,8 @@ def test_no_match_is_waited_for_when_the_duel_port_is_out_of_reach(tmp_path, mon
     room = socket.create_server(("127.0.0.1", 0))
     asked, port = [], room.getsockname()[1]
 
-    class Away(Exception):
-        """Ends the slot, which runs for ever."""
+    class Away(BaseException):
+        """Ends the slot, which runs for ever and goes on after any Exception."""
 
     class Ladder:
         def __init__(self, *_told):
@@ -95,6 +95,9 @@ def test_no_match_is_waited_for_when_the_duel_port_is_out_of_reach(tmp_path, mon
     with pytest.raises(Away):  # an opponent would win without a game, so the slot is not online
         partner.seat(args, None, legal, reach, "md", 0)
     assert asked == ["/api/ladders", "wait", "/api/ladders"]
+    monkeypatch.setattr(Ladder, "call", lambda self, path: {"an answer": "without the port"})
+    with pytest.raises(Away):  # the slot goes on after whatever went wrong: one that ended would not come back
+        partner.seat(args, None, legal, reach, "md", 0)
 
 
 def test_the_decks_are_asked_once_for_all_slots(tmp_path, monkeypatch):
