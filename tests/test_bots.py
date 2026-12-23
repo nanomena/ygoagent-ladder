@@ -3,8 +3,11 @@
 import importlib.util
 import json
 from pathlib import Path
+import socket
 import sys
 from types import SimpleNamespace
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("partner", ROOT / "bots/windbot.py")
@@ -25,16 +28,24 @@ def test_a_match_is_told_in_a_file_of_its_own(tmp_path, capsys):
     (tmp_path / "stand_in.py").write_text(STAND_IN)
     args = SimpleNamespace(launcher=[sys.executable, "stand_in.py"], windbot=tmp_path)
     cards = partner.Cards(None, tmp_path / "cards.cdb", None)
-    match = {"id": 7, "host": "h", "port": 6009, "code": "the code", "deck": {"name": "Blackwing", "main": [1, 2], "extra": [3]}}
+    room = socket.create_server(("127.0.0.1", 0))
+    port = room.getsockname()[1]
+    match = {"id": 7, "host": "127.0.0.1", "port": port, "code": "the code", "deck": {"name": "Blackwing", "main": [1, 2], "extra": [3]}}
     assert partner.play(args, cards, match)
     seen = json.loads((tmp_path / "seen.json").read_text())
     assert len(seen["arguments"]) == 1 and seen["arguments"][0].startswith("Config=/") and "code" not in seen["arguments"][0]
-    assert (seen["Name"], seen["Deck"], seen["Host"], seen["Port"], seen["HostInfo"], seen["Chat"]) == ("WindBot", "Blackwing", "h", "6009", "the code", "False")
+    assert (seen["Name"], seen["Deck"], seen["Host"], seen["Port"], seen["HostInfo"], seen["Chat"]) == ("WindBot", "Blackwing", "127.0.0.1", str(port), "the code", "False")
     assert seen["DbPath"] == str(tmp_path / "cards.cdb") and seen["deck"] == "#main\n1\n2\n#extra\n3\n!side\n" and seen["folder"] == "0o700"
     assert not Path(seen["DeckFile"]).exists()  # nothing of the match stays behind
     said = capsys.readouterr().out
     assert "match 7 with Blackwing: WindBot ended with 0" in said and said.rstrip().endswith("the end") and len(said) < 2200
-    assert not partner.play(args, cards, match | {"port": 1})
+    (tmp_path / "stand_in.py").write_text(STAND_IN.replace('== 1)', '> 0)'))
+    assert not partner.play(args, cards, match)
+    room.close()
+    (tmp_path / "seen.json").unlink()
+    with pytest.raises(OSError):  # WindBot would end as after a match, and the opponent would win match after match
+        partner.play(args, cards, match)
+    assert not (tmp_path / "seen.json").exists()
 
 
 def test_the_decks_are_asked_once_for_all_slots(tmp_path, monkeypatch):

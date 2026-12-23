@@ -79,15 +79,14 @@ nginx -t && systemctl reload-or-restart nginx
 systemctl enable -q nginx "$name"-{engine,gateway,web}.service
 systemctl restart "$name"-{engine,gateway,web}.service
 [ -n "$test" ] || systemctl enable -q --now "$name"-{daily,cert,watch}.timer
-if [ -n "$windbot" ]; then
+# an update leaves a partner alone that was turned off: it may run on another machine, and its key with it
+if [ -n "$windbot" ] && { [ "$windbot" != installed ] || systemctl is-enabled -q "$name-windbot.service"; }; then
     if [ ! -s "$etc/windbot.key" ]; then
         new=$(mktemp -u "$state/ladder/key.XXXXXX")
-        (cd "$root/ladder" && runuser -u ladder -- env PYTHONDONTWRITEBYTECODE=1 "$root/venv/bin/python" -m ladder_server --data "$state/ladder" sparring WindBot --key-file "$new")
+        (cd "$root/ladder" && runuser -u ladder -- env PYTHONDONTWRITEBYTECODE=1 "$root/venv/bin/python" -m ladder_server --data "$state/ladder" sparring WindBot --key-file "$new") \
+            || { rm -f "$new"; exit 1; }
         install -o root -g ladder -m 640 "$new" "$etc/windbot.key" && rm "$new"
     fi
-    # an update leaves a partner alone that was turned off: it may run on another machine
-    if [ "$windbot" != installed ] || systemctl is-enabled -q "$name-windbot.service"; then
-        systemctl enable -q "$name-windbot.service" && systemctl restart "$name-windbot.service"
-    fi
+    systemctl enable -q "$name-windbot.service" && systemctl restart "$name-windbot.service"
 fi
 systemctl --no-pager --plain list-units "$name-*"

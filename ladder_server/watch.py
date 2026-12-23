@@ -97,6 +97,8 @@ def run(data, url, host, running, once, sleep=time.sleep):
         sleep(AGAIN)
         again = look(data, url, host, running, once)
         faults = {name: text for name, text in again.items() if name in faults}
+    if "pages" in faults:  # then nobody can say whether a partner is online
+        faults |= {name: text for name, text in before.items() if name.startswith("partner ")}
     new, over = [name for name in faults if name not in before], [name for name in before if name not in faults]
     lines = ["故障：" + faults[name] for name in new] + ["已恢复：" + before[name] for name in over]
     for line in lines:

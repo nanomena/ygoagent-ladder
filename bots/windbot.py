@@ -9,6 +9,7 @@ import argparse
 import json
 from pathlib import Path
 import secrets
+import socket
 import subprocess
 import sys
 import tempfile
@@ -78,6 +79,7 @@ def playable(lobby, ladder, folder):
 def play(args, cards, match):
     """True if WindBot ended as it does after a match. What it has to know goes into a file that only this user can read:
     everybody on a machine sees the command line of a process, and who has the code of a room can take the seat."""
+    socket.create_connection((match["host"], match["port"]), 10).close()  # WindBot ends with 0 also if it cannot connect
     deck = match["deck"]
     with tempfile.TemporaryDirectory() as folder:
         folder = Path(folder)
