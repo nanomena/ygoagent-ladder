@@ -841,6 +841,14 @@ def test_the_sparring_partner_does_not_keep_participants_apart(world, monkeypatc
             for match in t.store.playing():
                 t.store.void(match["id"], "admin")
 
+        other = (await asyncio.gather(t.wait(b), t.wait(spar, "second")))[0]["match"]
+        alone, mine = asyncio.create_task(t.wait(a)), f"{t.store.account(a['key'])['id']}:s"
+        await asyncio.sleep(0.1)
+        t.ladder.sparred[mine] = 0
+        await t.ladder.pair()
+        assert t.ladder.sparred[mine] > 0  # nobody else waits, and still it is seen to wait for b
+        t.store.void(other["id"], "admin")
+        assert (await alone)["match"] is None
         assert (await t.pair(a, spar))[0]  # b does not come
         assert (await asyncio.gather(t.wait(a, "second"), t.wait(spar, "second")))[0]["match"]  # playing itself is nobody to wait for
         monkeypatch.setattr(pairing, "BACK", 30)
@@ -1008,11 +1016,29 @@ def test_what_counts_as_a_fault(tmp_path, monkeypatch):
     states["partner"] = "inactive"
     monkeypatch.setattr(watch, "_state", lambda unit, question="is-active": (states if question == "is-active" else enabled)[unit])
     monkeypatch.setattr(watch, "certificate_left", lambda host: 3600)
-    monkeypatch.setattr(watch.urllib.request, "urlopen", lambda *_, **__: io.BytesIO(b"{}"))
+    pages = {"http://x/api/ladders": {"ladders": [{"id": "md", "status": "open"}, {"id": "ocg", "status": "open"}, {"id": "old", "status": "closed"}]},
+             "http://x/api/ladders/md": {"agents": [{"sparring": 1, "online": True}, {"sparring": 0, "online": False}]},
+             "http://x/api/ladders/ocg": {"agents": [{"sparring": 1, "online": False}, {"sparring": 0, "online": True}]}}
+    monkeypatch.setattr(watch.urllib.request, "urlopen", lambda url, **_: io.BytesIO(json.dumps(pages[url]).encode()))
     (tmp_path / "backups").mkdir()
     (tmp_path / "account.secret").touch()
     look = lambda: set(watch.look(tmp_path, "http://x", "h", ["web", "engine", "partner"], ["cert", "daily"])) - {"disk"}
+    assert look() == {"engine", "cert", "certificate"}  # no database yet, so no partner is expected
+    store = Store(tmp_path / "ladder.sqlite3")
+    number, _ = store.register("partner", "sparring partner")
     assert look() == {"engine", "cert", "certificate"}
+    store.set_account(number, status="active", sparring=1)
+    assert look() == {"engine", "cert", "certificate", "partner ocg"}  # it may run elsewhere, so only the ladder knows
+    store.set_account(number, status="disabled")
+    assert look() == {"engine", "cert", "certificate"}
+    del pages["http://x/api/ladders/md"]
+    store.set_account(number, status="active")
+    monkeypatch.setattr(watch.urllib.request, "urlopen", lambda url, **_: io.BytesIO(json.dumps(pages.get(url, {})).encode()))
+    assert look() == {"engine", "cert", "certificate", "pages"}
+    pages["http://x/api/ladders/md"] = {"agents": []}
+    pages["http://x/api/ladders/ocg"]["agents"][0]["online"] = True
+    assert look() == {"engine", "cert", "certificate", "partner md"}
+    store.set_account(number, status="disabled")
     monkeypatch.setattr(watch, "BACKUP", -1)
     assert "backup" in look()
 

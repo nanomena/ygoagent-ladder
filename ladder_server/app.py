@@ -366,7 +366,7 @@ class Ladder:
 
     async def pair(self):
         """Start matches while there are rooms and willing agents."""
-        if self.held() or len(self.waiting) < 2 or not await self.engine_ready():
+        if self.held() or not self.waiting or not await self.engine_ready():  # also for one alone: it may be waiting for others to finish
             return
         playing = self.store.playing()
         rooms = self.config["max_rooms"] - len(playing)

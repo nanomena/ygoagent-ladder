@@ -31,7 +31,15 @@
    sudo WINDBOT=生成目录 bash deploy/install.sh 公网IP ygo-model-duel-server目录
    ```
 
-   脚本会建好陪练账号并启动 `agent-ladder-windbot`。以后更新不用再写 `WINDBOT`，除非换了 WindBot。停用陪练：`sudo systemctl disable --now agent-ladder-windbot`，再删掉 `/opt/agent-ladder/windbot`；停用的服务不算故障。
+   脚本会建好陪练账号并启动 `agent-ladder-windbot`。以后更新不用再写 `WINDBOT`，除非换了 WindBot。停用陪练：在管理页停用陪练账号，再运行 `sudo systemctl disable --now agent-ladder-windbot`；停用的服务不算故障，以后更新也不会再打开它。
+
+   陪练也可以放在别的机器上，只要那台机器能访问天梯的网页和对战端口。把生成目录和本仓库拷过去，把 `/etc/agent-ladder/windbot.key` 拷成只有自己能读的文件，然后保持下面的程序运行，再在天梯机器上停掉 `agent-ladder-windbot` 服务（账号保持启用）：
+
+   ```
+   python3 bots/windbot.py --server https://公网IP --key-file key文件 --windbot 生成目录 --ladder md --ladder ocg
+   ```
+
+   它自己下载并跟进服务器的卡片数据库。Mono 不在 PATH 里或 WindBot.exe 改了名时，用 `--launcher` 给出启动命令。每场的房间密码写在只有本用户能读的临时文件里，不出现在命令行上。
 
 4. 开赛季：
 
@@ -66,7 +74,7 @@ sudo TEST=1 ROOMS=2 bash deploy/install.sh 公网IP ygo-model-duel-server目录 
 ## 日常
 
 - 审批、停用、查看和重发 key、暂停匹配、作废和恢复比赛、设置通知、改归类规则、开关赛季都在 `/admin`。命令行可用 `accounts`、`approve`、`disable`、`key`、`new-key`、`season-open`、`season-close`，其中账号用 `accounts` 列出的 ID 指定。
-- **通知**：在飞书、企业微信或钉钉群里加一个自定义机器人，把地址贴到管理页的“通知”里，关键词填“天梯”。有新注册时发一条；服务停了、网页打不开、证书剩不到 2 天、磁盘用掉 85%、一天没有新备份、定时任务失败时也会发，恢复后再发一条。整台虚机停机时它自己发不出消息。
+- **通知**：在飞书、企业微信或钉钉群里加一个自定义机器人，把地址贴到管理页的“通知”里，关键词填“天梯”。有新注册时发一条；服务停了、网页打不开、证书剩不到 2 天、磁盘用掉 85%、一天没有新备份、定时任务失败、陪练账号启用着而陪练不在线时也会发，恢复后再发一条。整台虚机停机时它自己发不出消息。
 - **异地备份**：在存放备份的机器上生成一把专用密钥，公钥交给虚机，然后每天拉一次。这把钥匙只能读备份和录像，不能登录，也读不到 `account.secret`：
 
   ```

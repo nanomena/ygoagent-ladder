@@ -1,0 +1,63 @@
+"""The runner of the sparring partner, with a stand-in for WindBot."""
+
+import importlib.util
+import json
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location("partner", ROOT / "bots/windbot.py")
+partner = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(partner)
+
+STAND_IN = """import json, os, sys
+key, _, path = sys.argv[1].partition("=")
+told = dict(line.rstrip("\\n").split("=", 1) for line in open(path))
+told.update(arguments=sys.argv[1:], folder=oct(os.stat(os.path.dirname(path)).st_mode & 0o777), deck=open(told["DeckFile"]).read())
+json.dump(told, open("seen.json", "w"))
+print("x" * 5000 + "the end")
+sys.exit(int(told["Port"]) == 1)
+"""
+
+
+def test_a_match_is_told_in_a_file_of_its_own(tmp_path, capsys):
+    (tmp_path / "stand_in.py").write_text(STAND_IN)
+    args = SimpleNamespace(launcher=[sys.executable, "stand_in.py"], windbot=tmp_path)
+    cards = partner.Cards(None, tmp_path / "cards.cdb", None)
+    match = {"id": 7, "host": "h", "port": 6009, "code": "the code", "deck": {"name": "Blackwing", "main": [1, 2], "extra": [3]}}
+    assert partner.play(args, cards, match)
+    seen = json.loads((tmp_path / "seen.json").read_text())
+    assert len(seen["arguments"]) == 1 and seen["arguments"][0].startswith("Config=/") and "code" not in seen["arguments"][0]
+    assert (seen["Name"], seen["Deck"], seen["Host"], seen["Port"], seen["HostInfo"], seen["Chat"]) == ("WindBot", "Blackwing", "h", "6009", "the code", "False")
+    assert seen["DbPath"] == str(tmp_path / "cards.cdb") and seen["deck"] == "#main\n1\n2\n#extra\n3\n!side\n" and seen["folder"] == "0o700"
+    assert not Path(seen["DeckFile"]).exists()  # nothing of the match stays behind
+    said = capsys.readouterr().out
+    assert "match 7 with Blackwing: WindBot ended with 0" in said and said.rstrip().endswith("the end") and len(said) < 2200
+    assert not partner.play(args, cards, match | {"port": 1})
+
+
+def test_the_decks_are_asked_once_for_all_slots(tmp_path, monkeypatch):
+    asked = []
+    monkeypatch.setattr(partner, "playable", lambda lobby, ladder, folder: asked.append((ladder, folder)) or [ladder])
+    legal = partner.Decks(tmp_path)
+    assert [legal.of(None, ladder) for ladder in ("md", "md", "ocg", "md")] == [["md"], ["md"], ["ocg"], ["md"]]
+    assert asked == [("md", tmp_path), ("ocg", tmp_path)]
+    legal.forget("md")  # the ladder refused them
+    legal.forget("none")
+    assert legal.of(None, "md") == ["md"] and legal.of(None, "ocg") == ["ocg"] and len(asked) == 3
+    monkeypatch.setattr(partner, "FRESH", -1)
+    legal.of(None, "ocg")
+    assert len(asked) == 4
+
+
+def test_the_card_database_follows_the_server(tmp_path, monkeypatch):
+    asked = []
+    lobby = SimpleNamespace(card_database=lambda folder: asked.append(folder) or folder / "cards.cdb")
+    cards = partner.Cards(lobby, None, tmp_path)
+    assert cards.path() == (tmp_path / "cards.cdb").resolve() == cards.path() and len(asked) == 1
+    monkeypatch.setattr(partner, "LOOK", -1)
+    cards.path()
+    assert len(asked) == 2
+    own = partner.Cards(lobby, tmp_path / "own.cdb", None)
+    assert own.path() == tmp_path / "own.cdb" and len(asked) == 2  # a file that was given is never replaced

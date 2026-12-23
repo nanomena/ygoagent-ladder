@@ -6,7 +6,7 @@
 # TEST=1 installs a second ladder beside the first, with its own data, keys and engine: the test server. Its names end
 # in -test, its pages are on port 8443 and its duels on 6010; it uses the certificate of the first.
 # WINDBOT=DIR (made by bots/build-windbot.sh; needs Mono) also installs or updates the sparring partner. Without it an
-# installed one stays as it is.
+# installed one stays as it is, and one whose service was disabled stays off.
 # Expects Node in /opt/node, certbot in /opt/certbot, nginx and sqlite3. Data and keys are never overwritten.
 # An update pauses matchmaking, waits for the running matches and backs up the database first.
 set -euo pipefail
@@ -85,6 +85,9 @@ if [ -n "$windbot" ]; then
         (cd "$root/ladder" && runuser -u ladder -- env PYTHONDONTWRITEBYTECODE=1 "$root/venv/bin/python" -m ladder_server --data "$state/ladder" sparring WindBot --key-file "$new")
         install -o root -g ladder -m 640 "$new" "$etc/windbot.key" && rm "$new"
     fi
-    systemctl enable -q "$name-windbot.service" && systemctl restart "$name-windbot.service"
+    # an update leaves a partner alone that was turned off: it may run on another machine
+    if [ "$windbot" != installed ] || systemctl is-enabled -q "$name-windbot.service"; then
+        systemctl enable -q "$name-windbot.service" && systemctl restart "$name-windbot.service"
+    fi
 fi
 systemctl --no-pager --plain list-units "$name-*"

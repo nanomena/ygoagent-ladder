@@ -1,12 +1,14 @@
 """The ladder's sparring partner: WindBot (github.com/IceYGO/windbot) as a participant that is always online.
 
 It waits like any other agent; the ladder gives it only opponents that find nobody else. One WindBot process per match.
-bots/build-windbot.sh builds the directory named with --windbot.
+bots/build-windbot.sh builds the directory named with --windbot. It runs on the ladder's machine or on any other that
+reaches the ladder: without --cards it fetches the server's card database and keeps it up to date.
 """
 
 import argparse
 import json
 from pathlib import Path
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -21,10 +23,44 @@ VERSION = "507b97e"  # the commit it is built from
 JOKES = {"MokeyMokey", "MokeyMokeyKing"}
 DECKS = 20  # the ladder takes no more from one agent
 LONGEST = 3 * 3600
+LOOK = 600  # seconds until the server is asked again whether its card database changed
+FRESH = 300  # and for how long its answer about the decks is used
 
 
 def log(text):
     print(text, flush=True)
+
+
+class Cards:
+    """The card database WindBot reads: the file given, else the server's, fetched again when it changed."""
+
+    def __init__(self, lobby, file, cache):
+        self.lobby, self.file, self.cache, self.looked, self.lock = lobby, file, cache, 0, threading.Lock()
+
+    def path(self):
+        with self.lock:
+            if not self.file or self.cache and time.time() - self.looked > LOOK:
+                self.file, self.looked = Path(self.lobby.card_database(self.cache)).resolve(), time.time()
+            return self.file
+
+
+class Decks:
+    """What playable found, asked once for all slots of a ladder: the server answers one address only so often."""
+
+    def __init__(self, folder):
+        self.folder, self.found, self.lock = folder, {}, threading.Lock()
+
+    def of(self, lobby, ladder):
+        with self.lock:
+            when, decks = self.found.get(ladder, (0, None))
+            if time.time() - when > FRESH:
+                decks = playable(lobby, ladder, self.folder)
+                self.found[ladder] = time.time(), decks
+            return decks
+
+    def forget(self, ladder):
+        with self.lock:
+            self.found.pop(ladder, None)
 
 
 def playable(lobby, ladder, folder):
@@ -39,26 +75,30 @@ def playable(lobby, ladder, folder):
     return legal[:DECKS]
 
 
-def play(args, match):
+def play(args, cards, match):
+    """True if WindBot ended as it does after a match. What it has to know goes into a file that only this user can read:
+    everybody on a machine sees the command line of a process, and who has the code of a room can take the seat."""
     deck = match["deck"]
-    with tempfile.NamedTemporaryFile("w", suffix=".ydk") as file:
-        file.write("\n".join(["#main", *map(str, deck["main"]), "#extra", *map(str, deck["extra"]), "!side", ""]))
-        file.flush()
-        done = subprocess.run(["mono", "WindBot.exe", "Name=WindBot", "Deck=" + deck["name"], "DeckFile=" + file.name, "Host=" + match["host"],
-                               f"Port={match['port']}", "HostInfo=" + match["code"], "Chat=False", "DbPath=" + str(args.cards)],
-                              cwd=args.windbot, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", timeout=LONGEST)
+    with tempfile.TemporaryDirectory() as folder:
+        folder = Path(folder)
+        (folder / "deck.ydk").write_text("\n".join(["#main", *map(str, deck["main"]), "#extra", *map(str, deck["extra"]), "!side", ""]))
+        told = {"Name": "WindBot", "Deck": deck["name"], "DeckFile": folder / "deck.ydk", "Host": match["host"], "Port": match["port"],
+                "HostInfo": match["code"], "Chat": "False", "DbPath": cards.path()}
+        (folder / "match.conf").write_text("".join(f"{key}={value}\n" for key, value in told.items()))
+        done = subprocess.run([*args.launcher, f"Config={folder / 'match.conf'}"], cwd=args.windbot, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              text=True, errors="replace", timeout=LONGEST)
     log(f"match {match['id']} with {deck['name']}: WindBot ended with {done.returncode}: {done.stdout[-2000:].strip()}")
     return done.returncode == 0
 
 
-def seat(args, ladder, slot):
+def seat(args, cards, legal, ladder, slot):
     lobby = Lobby(args.server, args.key_file.read_text().strip())
-    name = f"{ladder}-{slot}-{int(time.time())}"  # a new one after a restart: a match that was running then is lost
+    name = f"{ladder}-{slot}-{secrets.token_hex(4)}"  # a new one after a restart: a match that was running then is lost
     entry, done, pause = None, None, 0
     while True:
         try:
             if entry is None:
-                decks = playable(lobby, ladder, args.windbot)
+                decks = legal.of(lobby, ladder)
                 entry = lobby.enter(ladder, "WindBot", VERSION, decks)["entry"]
                 log(f"{ladder} {slot}: online with {', '.join(deck['name'] for deck in decks)}")
             answer = lobby.wait(entry, name, None, done)
@@ -70,7 +110,7 @@ def seat(args, ladder, slot):
                 continue
             done = match["id"]  # also if it leaves too early: it cannot join a running duel again, so it forfeits
             try:
-                worked = play(args, match)
+                worked = play(args, cards, match)
             except (OSError, subprocess.SubprocessError) as problem:
                 log(f"{ladder} {slot}: {problem!r}")
                 worked = False
@@ -79,6 +119,7 @@ def seat(args, ladder, slot):
         except LobbyError as problem:  # no season, or the environment changed and a deck is no longer legal
             log(f"{ladder} {slot}: {problem}")
             entry = None
+            legal.forget(ladder)
             time.sleep(60)
         except OSError as problem:
             log(f"{ladder} {slot}: {problem!r}")
@@ -89,12 +130,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--server", required=True)
     parser.add_argument("--key-file", type=Path, required=True)
-    parser.add_argument("--windbot", type=Path, required=True)
-    parser.add_argument("--cards", type=Path, required=True)
+    parser.add_argument("--windbot", "--bot", dest="windbot", type=Path, required=True, help="the directory made by bots/build-windbot.sh")
+    parser.add_argument("--launcher", nargs="+", default=["mono", "WindBot.exe"], help="the command that starts WindBot in that directory")
+    parser.add_argument("--cards", type=Path, help="the card database, if the server's is on this machine")
+    parser.add_argument("--cache", type=Path, default=Path.home() / ".cache/agent-ladder-bot", help="else the server's is kept here")
     parser.add_argument("--ladder", action="append", required=True)
     parser.add_argument("--slots", type=int, default=2, help="matches at once in each ladder")
     args = parser.parse_args()
-    threads = [threading.Thread(target=seat, args=(args, ladder, slot), daemon=True) for ladder in args.ladder for slot in range(args.slots)]
+    args.windbot = args.windbot.resolve()
+    cards = Cards(Lobby(args.server), args.cards and args.cards.resolve(), None if args.cards else args.cache)
+    cards.path()
+    legal = Decks(args.windbot)
+    threads = [threading.Thread(target=seat, args=(args, cards, legal, ladder, slot), daemon=True) for ladder in args.ladder for slot in range(args.slots)]
     for thread in threads:
         thread.start()
     for thread in threads:

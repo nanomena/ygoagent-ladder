@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import shutil
 import socket
+import sqlite3
 import ssl
 import subprocess
 import time
@@ -28,6 +29,18 @@ def certificate_left(host):
         return ssl.cert_time_to_seconds(secure.getpeercert()["notAfter"]) - time.time()
 
 
+def partner_wanted(data):
+    """Whether the ladder has a sparring partner that is meant to be online. It may run on another machine."""
+    try:
+        database = sqlite3.connect(f"file:{Path(data) / 'ladder.sqlite3'}?mode=ro", uri=True, timeout=10)
+        try:
+            return database.execute("SELECT 1 FROM accounts WHERE sparring AND status='active'").fetchone() is not None
+        finally:
+            database.close()
+    except sqlite3.Error:
+        return False
+
+
 def look(data, url, host, running, once):
     """{fault: what to say about it}. running: units that must run; once: units that run now and then."""
     faults = {}
@@ -39,8 +52,14 @@ def look(data, url, host, running, once):
             faults[unit] = f"定时任务 {unit} 上次运行失败"
     try:
         with urllib.request.urlopen(url + "/api/ladders", timeout=15) as response:
-            json.load(response)
-    except (OSError, ValueError) as problem:
+            ladders = json.load(response)["ladders"]
+        for ladder in ladders if partner_wanted(data) else []:
+            if ladder["status"] == "open":
+                with urllib.request.urlopen(f"{url}/api/ladders/{ladder['id']}", timeout=15) as response:
+                    agents = json.load(response)["agents"]
+                if not any(agent["sparring"] and agent["online"] for agent in agents):
+                    faults["partner " + ladder["id"]] = f"陪练不在线（{ladder['id']} 天梯）"
+    except (OSError, ValueError, KeyError, TypeError) as problem:
         faults["pages"] = f"网页接口没有响应（{type(problem).__name__}）"
     if host:
         try:
