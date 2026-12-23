@@ -13,9 +13,12 @@ const {createOcgcoreWrapper, DirScriptReaderEx, SqljsCardReader, playYrpStep} = 
   wrapper.setCardReader(SqljsCardReader(new SQL.Database(fs.readFileSync(base + '/cards.cdb'))));
   const games = new DatabaseSync(data + '/ladder.sqlite3', {readOnly: true}).prepare(
     'SELECT match, number, first, winner, turns, replay_sha256 AS replay FROM games WHERE match >= ? ORDER BY match, number').all(+from);
-  let same = 0, missing = 0, different = 0;
+  let gone = new Set();  // folders of replays that only the backup has now (ladder_server/archive.py)
+  try { gone = new Set(new DatabaseSync(data + '/ladder.sqlite3', {readOnly: true}).prepare('SELECT folder FROM archived').all().map(row => row.folder)); } catch {}
+  let same = 0, missing = 0, different = 0, archived = 0;
   for (const game of games) {
     if (!game.replay) { missing++; continue; }
+    if (gone.has(Math.floor(game.match / 1000))) { archived++; continue; }
     const file = path.join(data, 'replays', String(Math.floor(game.match / 1000)).padStart(4, '0'), game.match + '-' + game.number + '.yrp');
     let turns = 0, winner = null, failure = '';
     try {
@@ -29,5 +32,5 @@ const {createOcgcoreWrapper, DirScriptReaderEx, SqljsCardReader, playYrpStep} = 
     if (seat === game.winner && turns === game.turns) same++;
     else { different++; console.log(path.basename(file), 'recorded', game.winner, game.turns, 'replayed', seat, turns, failure); }
   }
-  console.log(JSON.stringify({games: games.length, same, different, without_replay: missing}));
+  console.log(JSON.stringify({games: games.length, same, different, without_replay: missing, archived}));
 })();

@@ -60,6 +60,7 @@ CREATE TABLE IF NOT EXISTS scores(season INTEGER NOT NULL REFERENCES seasons(id)
   wins INTEGER NOT NULL, draws INTEGER NOT NULL, games INTEGER NOT NULL, day INTEGER NOT NULL, score REAL NOT NULL, weight REAL NOT NULL,
   PRIMARY KEY(season, first, first_kind, second, second_kind)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS scores_by_second ON scores(season, second, second_kind, first, first_kind, wins, draws, games);
+CREATE TABLE IF NOT EXISTS archived(folder INTEGER PRIMARY KEY, sha256 TEXT NOT NULL, removed REAL NOT NULL);
 """  # scores: the finished matches added up, so that no page and no rating reads them all. It can always be made again
 #      from the games. wins and draws are those of the agent going first; score and weight have decayed up to that day.
 GAMES = 2
@@ -526,6 +527,13 @@ class Store:
         for row in rows:
             row["games"] = self.all("SELECT * FROM games WHERE match=? ORDER BY number", row["id"])
         return total, rows
+
+    def archived(self):
+        """The folders of replays that are no longer here: the backup has them (archive.py)."""
+        return {row["folder"] for row in self.all("SELECT folder FROM archived")}
+
+    def archive(self, folder, sha256, now):
+        self.db.execute("INSERT OR REPLACE INTO archived VALUES(?,?,?)", (folder, sha256, now))
 
     def unrated(self, season, entry=None):
         """{entry: games it finished that no rating counts}, for a season or for one entry of it."""

@@ -19,7 +19,7 @@ import zipfile
 from aiohttp import ClientError, ClientSession, ClientTimeout, web
 from PIL import Image
 
-from . import decks, notify, pairing, rating, replays, sdk
+from . import archive, decks, notify, pairing, rating, replays, sdk
 from .admin import Admin
 from .decks import Refused
 from .kinds import Kinds
@@ -35,6 +35,7 @@ LONGEST = 3 * 3600
 AWAY = 10  # an agent that did not ask again for this long has left the queue
 FRESH = 3  # seconds a ranking is reused, so that many viewers cost one query
 BATCH = 200  # matches packed at a time, when all replays are downloaded
+LABELS = 5000  # matches whose labels are one file of that download
 REASONS = {0: "surrender", 1: "lp", 2: "deckout", 3: "timeout"}
 ART = "https://images.ygoprodeck.com/images/cards_cropped/{}.jpg"
 Z95 = 1.96
@@ -610,7 +611,7 @@ class Ladder:
         return payload
 
     def replay_path(self, match, number):
-        return self.data / "replays" / f"{match // 1000:04d}" / f"{match}-{number}.yrp"
+        return self.data / "replays" / replays.folder(match) / f"{match}-{number}.yrp"
 
     def keep_replay(self, match, number, payload):
         path = self.replay_path(match, number)
@@ -745,11 +746,13 @@ class Ladder:
         people = self.people({row[side] for row in rows for side in "ab"})
         icons = self.icons({row["deck_" + side] for row in rows for side in "ab"})
         elo = lambda row, key: round(row[key], 1) if row["rated"] else None  # no rating moved, whatever an older version noted
+        gone = self.store.archived()  # folders of replays that only the backup has now
         side = lambda row, which: {"agent": people[row[which]], "deck": icons[row["deck_" + which]],
                                    "before": elo(row, "before_" + which), "after": elo(row, "after_" + which)}
         return [{"id": row["id"], "time": row["finished"], "rated": bool(row["rated"]), "a": side(row, "a"), "b": side(row, "b"), "games": [
             {"number": g["number"], "first": g["first"], "winner": g["winner"], "reason": g["reason"], "turns": g["turns"],
-             "replay": bool(g["replay_sha256"])} for g in row["games"]]} for row in rows]
+             "replay": bool(g["replay_sha256"]) and row["id"] // replays.FOLDER not in gone,
+             "archived": bool(g["replay_sha256"]) and row["id"] // replays.FOLDER in gone} for g in row["games"]]} for row in rows]
 
     def entries(self, where, *values):
         return self.store.all("SELECT e.id, e.elo, e.error, e.games, g.name, g.version, c.name AS player, c.sparring FROM entries e "
@@ -885,6 +888,9 @@ class Ladder:
         game = self.store.one("SELECT g.replay_sha256 FROM games g JOIN matches m ON m.id=g.match "
                               "WHERE g.match=? AND g.number=? AND m.status='done'", match, number)
         path = self.replay_path(match, number)
+        if game and game["replay_sha256"] and match // replays.FOLDER in self.store.archived():
+            return error(404, "这一局的录像已经归档，不在服务器上了", "the replay of this game has been archived and is no longer on the server",
+                         "このデュエルのリプレイは保管庫に移され、サーバーにはありません")
         if not game or not game["replay_sha256"] or not path.is_file():
             return error(404, "这一局没有录像", "this game has no replay", "このデュエルのリプレイはありません")
         return web.FileResponse(path, headers={
@@ -892,7 +898,9 @@ class Ladder:
             "Content-Disposition": f'attachment; filename="{match}-{number}.yrp"'})
 
     async def replay_archive(self, request):
-        """The replays of all the matches with an agent and a deck type, the latest first, packed while they are sent."""
+        """The replays of all the matches with an agent and a deck type, the latest first, packed while they are sent.
+        With them labels.jsonl, a line for each replay: who played, with which decks, who won, and the ratings. After
+        every LABELS matches a new file of labels begins (labels-2.jsonl, ...): a file of a zip is sent in one piece."""
         season = self.season_or_404(request)
         agent, kind = (whole(request.query.get(key, "")) for key in ("agent", "deck"))
         response = web.StreamResponse(headers={
@@ -900,12 +908,20 @@ class Ladder:
             "Content-Disposition": f'attachment; filename="{season["ladder"]}-season{season["number"]}-replays.zip"'})
         await response.prepare(request)
         out = Outgoing()
-        archive, before = zipfile.ZipFile(out, "w", zipfile.ZIP_STORED), None
+        packed, before, lines, labeled, files = zipfile.ZipFile(out, "w", zipfile.ZIP_STORED), None, [], 0, 0
 
-        def add(paths):
+        def add(paths, labels):
             for path in paths:
                 if path.is_file():
-                    archive.write(path, path.name)
+                    packed.write(path, path.name)
+                    lines.append(labels[path.name])
+
+        def label():
+            nonlocal lines, labeled, files
+            files += 1
+            packed.writestr(zipfile.ZipInfo("labels.jsonl" if files == 1 else f"labels-{files}.jsonl", time.localtime()[:6]),
+                            archive.dumps(lines), zipfile.ZIP_DEFLATED)
+            lines, labeled = [], 0
 
         try:
             while True:
@@ -914,9 +930,15 @@ class Ladder:
                     if not rows:
                         break
                     before = rows[-1]["id"]
-                    await asyncio.to_thread(add, [self.replay_path(row["id"], g["number"]) for row in rows for g in row["games"] if g["replay_sha256"]])
+                    labels = {line["file"]: line for line in archive.labels(self.store, [row["id"] for row in rows])}
+                    await asyncio.to_thread(add, [self.replay_path(row["id"], g["number"]) for row in rows for g in row["games"] if g["replay_sha256"]], labels)
+                    labeled += len(rows)
+                    if labeled >= LABELS:
+                        await asyncio.to_thread(label)
                 await response.write(out.take())
-            await asyncio.to_thread(archive.close)
+            if lines or not files:
+                await asyncio.to_thread(label)
+            await asyncio.to_thread(packed.close)
             await response.write(out.take())
             await response.write_eof()
         except ConnectionResetError:

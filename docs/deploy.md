@@ -73,7 +73,7 @@ sudo TEST=1 ROOMS=2 bash deploy/install.sh 公网IP ygo-model-duel-server目录 
 | 路径 | 内容 |
 |---|---|
 | `/opt/agent-ladder` | 程序：`engine`、`gateway`、`ladder`，`ENGINE` 文件记录引擎、脚本和卡片的版本 |
-| `/var/lib/agent-ladder/ladder` | 数据库、录像、卡图、备份；`account.secret` 用来算出选手的 key，不进备份，丢了只是查不到旧 key，不影响参赛 |
+| `/var/lib/agent-ladder/ladder` | 数据库、录像（`replays`）、给备份用的录像包（`replay-archive`）、卡图、备份；`account.secret` 用来算出选手的 key，不进备份，丢了只是查不到旧 key，不影响参赛 |
 | `/etc/agent-ladder` | 内部密钥；`admin.key` 是管理员页 `/admin` 的登录密钥 |
 
 服务：`agent-ladder-engine`、`agent-ladder-gateway`、`agent-ladder-web`，以及陪练 `agent-ladder-windbot`。`agent-ladder-watch.timer` 每 5 分钟检查一次故障。每日备份 `agent-ladder-daily.timer` 保留两周；证书 `agent-ladder-cert.timer` 自动续期，IP 证书有效期只有 6 天。引擎只允许本机连接。
@@ -82,7 +82,7 @@ sudo TEST=1 ROOMS=2 bash deploy/install.sh 公网IP ygo-model-duel-server目录 
 
 - 审批、停用、查看和重发 key、暂停匹配、作废和恢复比赛、设置通知、改归类规则、开关赛季都在 `/admin`。命令行可用 `accounts`、`approve`、`disable`、`key`、`new-key`、`season-open`、`season-close`，其中账号用 `accounts` 列出的 ID 指定。
 - **通知**：在飞书、企业微信或钉钉群里加一个自定义机器人，把地址贴到管理页的“通知”里，关键词填“天梯”。有新注册时发一条；服务停了、网页打不开、证书剩不到 2 天、磁盘用掉 85%、一天没有新备份、定时任务失败、陪练账号启用着而陪练不在线时也会发，恢复后再发一条。整台虚机停机时它自己发不出消息。
-- **异地备份**：在存放备份的机器上生成一把专用密钥，公钥交给虚机，然后每天拉一次。这把钥匙只能读备份和录像，不能登录，也读不到 `account.secret`：
+- **异地备份**：在存放备份的机器上生成一把专用密钥，公钥交给虚机，然后每天拉一次。这把钥匙只能通过 rsync 读天梯的数据目录，再加一件事：告诉天梯自己已经存好了哪几包录像（`deploy/backup-door.sh`）。它不能登录，也读不到 `account.secret`。可以给几台机器各配一把：
 
   ```
   ssh-keygen -t ed25519 -N '' -C ladder-backup -f id_ladder_backup              # 存放备份的机器
@@ -90,7 +90,18 @@ sudo TEST=1 ROOMS=2 bash deploy/install.sh 公网IP ygo-model-duel-server目录 
   bash deploy/pull-backup.sh 公网IP id_ladder_backup known_hosts文件 存放目录      # 存放备份的机器，每天一次
   ```
 
-  拉完会检查数据库是否完好；最新的备份超过 30 小时就报错退出。数据库留 60 天，录像一直保留。
+  拉到的东西都是压缩包：数据库是 `backups/ladder-日期.sqlite3.gz`，留 60 天；录像是 `replay-archive/NNNN.tar.gz`，一包一千场，一直保留。拉完会检查数据库是否完好、录像包和天梯列出的 SHA-256 是否一致；最新的数据库超过 30 小时就报错退出。
+- **录像的标签、打包和清理**：每晚的定时任务（`deploy/daily.sh`，实际干活的是 `ladder replays`）做三件事。
+  1. 把每个录像目录 `replays/NNNN`（第 NNNN 千场）打成压缩包，里面是录像和 `labels.jsonl`。标签每局一行，内容见 [设计](design.md) 第 6 节。一千场都打完满一天后打成 `replay-archive/NNNN.tar.gz`，以后不再改；还没到这一步的每晚重打一份 `NNNN.part.tar.gz`。
+  2. 更新 `replay-archive/SHA256SUMS`（打好的包的校验值）和 `ratings.json`（各赛季当晚的 Elo：agent 版本、它用每种卡组的 Elo、卡组类型的强度）。
+  3. 录像太满时，从最老的一千场删起。太满有两种情况：录像和包合计超过上限（默认 50 GB，在 `agent-ladder-daily.service` 里用 `Environment=REPLAY_LIMIT_GB=数字` 改），删到上限的 80% 为止；或者磁盘剩下的文件数（inode）不到一成，删到剩两成为止。只删备份机器已经确认存好的包；一个都删不了时任务报错，故障检查会报“定时任务失败”。删掉之后，对局照常列在页面上，注明“录像已归档”，录像到备份里找。
+- **容量**（2026-12-23 在 4 核、7.7 GB 内存的虚机上实测）：
+  - 同时进行的比赛数由安装时的 `ROOMS` 限制，满了就排队。每场比赛引擎占 45～90 MB 内存。
+  - 双方都立即应答时，引擎主线程在 20 场左右吃满一个核，之后不出错，只是每局变慢；48 场正常；64 场引擎反复回收内存，对局速度减半；64 到 96 场之间引擎因 JavaScript 堆用尽（单元文件里 `--max-old-space-size=512`）崩溃，进行中的比赛全部丢失。
+  - 双方每步等 0.5 秒时，48 场用 0.8 核、4.2 GB；64 场用 1.25 核、4.9 GB，整机只剩 1.8 GB 可用内存。
+  - 所以这台机器上 `ROOMS` 不要超过 48，32 以内留有余量。全程网页接口延迟 8 到 20 毫秒。
+  - 一局录像平均 0.74 KB，在磁盘上占一个 4 KB 的块；连数据库在内一场比赛约 10 KB。录像文件小，先用完的是文件数：这台虚机的磁盘（118 GB）一共能放 780 万个文件，零散录像约能放 370 万场，这时才用掉 37 GB 左右。打完后三天内网关还留着一份副本，约 40 KB 一场。
+  - 每打完一场计分的比赛要重算一次全赛季的 Elo，耗时随“agent 版本 × 卡组类型”的组合数增长：约 200 个组合 35 毫秒，500 个 0.2 秒，1000 个 0.7 秒，2000 个 4 秒。组合数接近 1000 时要先把这一步改成后台计算。
 - **退回旧版**：退到没有陪练和故障检查的版本（`473908e` 及以前）前，先运行 `sudo systemctl disable --now agent-ladder-windbot.service agent-ladder-watch.timer`，否则这两个服务会反复报错。数据库不用改。
 - **更新脚本和卡片**：`sudo bash /opt/agent-ladder/ladder/deploy/update-cards.sh`。它先暂停匹配，等进行中的比赛打完再换，然后重启。
 - **更新 ocgcore**：上面的脚本会提示 npm 上有没有新版本。先在引擎的副本里升级并试打，再用 `install.sh` 换上。

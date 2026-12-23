@@ -4,6 +4,12 @@ import lzma
 import struct
 
 LIMIT = 16 * 1024 * 1024
+FOLDER = 1000  # matches whose replays share a folder
+
+
+def folder(match):
+    """The name of the folder a match's replays are kept in."""
+    return f"{match // FOLDER:04d}"
 
 
 def decks(payload):

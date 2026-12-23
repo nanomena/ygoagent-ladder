@@ -33,7 +33,7 @@ trap resume EXIT
 id ladder >/dev/null 2>&1 || useradd --system --home-dir "$state" --shell /usr/sbin/nologin ladder
 install -d "$root" /var/www/acme
 install -d -o root -g ladder -m 750 "$etc"
-install -d -o ladder -g ladder -m 750 "$state" "$state"/{engine,gateway,gateway/provisioning,ladder,ladder/backups}
+install -d -o ladder -g ladder -m 750 "$state" "$state"/{engine,gateway,gateway/provisioning,ladder,ladder/backups,ladder/replay-archive}
 for secret in pvp admin; do
     [ -s "$etc/$secret.key" ] || openssl rand -hex 32 > "$etc/$secret.key"
 done

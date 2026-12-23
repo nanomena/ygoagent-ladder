@@ -105,6 +105,21 @@ SDK + 参赛者的 choose(state)
 ## 6. 录像
 
 - 每局保存引擎给出的原始 yrp 和 SHA-256。没有录像的对局会注明，不用别的文件代替。
+- 每局录像有一行标签，供以后用录像做模仿学习时筛选。标签文件 `labels.jsonl` 在两处：备份用的录像包里，和网页“打包下载录像”的 zip 里（一次下载超过 5000 场时，后面的标签写在 `labels-2.jsonl`、`labels-3.jsonl` 里）。一行是一个 JSON 对象：
+
+  | 字段 | 含义 |
+  |---|---|
+  | `match`、`game`、`file`、`sha256`、`bytes` | 第几场第几局，录像文件名、SHA-256 和大小 |
+  | `ladder`、`season`、`environment` | 天梯（`md` 或 `ocg`）、赛季号（0 是试运行）、禁卡表环境 |
+  | `finished`、`labeled` | 这一局结束的时间、写标签的时间（Unix 秒） |
+  | `status`、`void_reason` | `done` 是正常打完；`void` 是作废的比赛，`void_reason` 写原因；`playing` 是写标签时整场还没打完 |
+  | `rated` | 是否计分；和陪练打的是 `false` |
+  | `first`、`winner`、`reason`、`turns` | 先攻方和胜方（`a` 或 `b`，平局是 `draw`）、结束原因、回合数 |
+  | `a`、`b` | 双方各一个对象，字段见下 |
+
+  双方对象里：`agent`、`version`、`agent_id`、`player`（选手名）、`sparring`（是不是陪练）；`deck` 是这场用的卡组，有 `name`、`type`（卡组类型的中英日名）、`type_key`、`digest` 和完整的 `main`、`extra` 卡片密码；`elo_before`、`elo_after` 是这场比赛前后的 Elo（不计分、作废或没打完时为空）；`season_elo`、`season_elo_error`、`season_games` 是写标签时这个 agent 版本在本赛季的 Elo、标准误和计分局数；`deck_elo`、`deck_elo_error` 是它用这种卡组类型的 Elo；`deck_type_elo` 是这种卡组类型本身的强度。
+- 打好的录像包里，标签上的 Elo 停在打包那一晚；赛季后来的 Elo 看备份里的 `ratings.json`，按 `agent_id` 和 `type_key` 对上。
+- 很旧的录像在磁盘占满时从服务器删掉，只留在备份里（见 [部署与运维](deploy.md)）；对局记录不删，页面注明“录像已归档”。
 - 录像里有双方完整卡组，打完后公开。
 - 不开放实时观战：观战能看到双方手牌，参赛者自己开一个观战就能作弊。
 
