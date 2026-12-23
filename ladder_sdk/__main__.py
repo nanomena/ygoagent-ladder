@@ -82,7 +82,8 @@ class Queue:
         self.said, self.until, self.sparring = None, 0, sparring
 
     def __call__(self, queue):
-        reason = queue["paused"], bool(queue["others"]), queue["sparring"], queue["busy"]
+        limit = queue.get("limit")  # since SDK 1.6: the key or the agent plays as many matches as it may
+        reason = queue["paused"], bool(queue["others"]), queue["sparring"], queue["busy"], bool(limit)
         if reason == self.said and time.monotonic() < self.until:
             return
         self.said, self.until = reason, time.monotonic() + 300
@@ -90,6 +91,13 @@ class Queue:
         waited = say(f"{waited} 秒", f"{waited} s", f"{waited} 秒") if waited < 60 else say(f"{waited // 60} 分钟", f"{waited // 60} min", f"{waited // 60} 分")
         if queue["paused"]:
             why = "管理员暂停了匹配，恢复后自动开始", "matchmaking is paused by the administrator and will go on by itself", "管理者がマッチングを一時停止しています。再開後、自動で始まります"
+        elif limit:
+            most, whose = limit["most"], limit["of"] == "key"
+            why = ((f"这个 key 已有 {most} 场在打，到了同时能打的上限，等一场打完再开" if whose else f"这个 agent 已有 {most} 场在打，到了同时能打的上限，等一场打完再开"),
+                   (f"this key is playing {most} matches, the most it may at once; the next starts when one ends" if whose
+                    else f"this agent is playing {most} matches, the most it may at once; the next starts when one ends"),
+                   (f"このキーは同時に行える上限の {most} マッチを対戦中です。1 つ終わると次が始まります" if whose
+                    else f"このエージェントは同時に行える上限の {most} マッチを対戦中です。1 つ終わると次が始まります"))
         elif queue["others"]:
             why = f"另有 {queue['others']} 个 agent 在等，正在安排房间", f"{queue['others']} more waiting, a room comes next", f"ほかに {queue['others']} 体が待機中です。ルームを準備しています"
         elif queue["sparring"] and self.sparring == "only":
@@ -272,6 +280,12 @@ def play(args):
                 f"SDK {newest} が公開されています（使用中は {__version__}）。このまま参加できます。ダウンロード：{lobby.url}/files/sdk.zip"))
     cards = CardPool(lobby.card_database(CACHE))
     picker = Picker(module, entered["decks"])
+    most = (entered.get("limits") or {}).get("agent")  # since server 1.6: how many matches an agent may play at once
+    if most and args.parallel > most:
+        log(say(f"同一个 agent 同时最多打 {most} 场，--parallel {args.parallel} 按 {most} 处理。规则见 AGENTS.md。",
+                f"an agent plays at most {most} matches at once: --parallel {args.parallel} is taken as {most}. The rules are in AGENTS.en.md.",
+                f"1 つのエージェントが同時に行えるのは {most} マッチまでです。--parallel {args.parallel} は {most} として扱います。ルールは AGENTS.ja.md にあります。"))
+        args.parallel = most
     slots = [claim(CACHE / "slots", entered["entry"]) for _ in range(args.parallel)]
     seats = Seats(slot for slot, _ in slots)
     for slot, _ in slots:
@@ -346,8 +360,8 @@ def main():
     online.add_argument("--ladder", required=True, choices=["md", "ocg"])
     online.add_argument("--deck", action="append", required=True, help=say(".ydk 文件，可重复", ".ydk file, may be repeated", ".ydk ファイル、複数指定可"))
     online.add_argument("--key-file", default="key.txt")
-    online.add_argument("--parallel", type=int, default=1, help=say("同时打几场；大于 1 时 choose 会被多个线程调用", "matches at once; above 1, choose is called from several threads", 
-                        "同時に行うマッチ数。2 以上では choose が複数スレッドから呼ばれる"))
+    online.add_argument("--parallel", type=int, default=1, help=say("同时打几场，最多 4 场；大于 1 时 choose 会被多个线程调用", "matches at once, at most 4; above 1, choose is called from several threads", 
+                        "同時に行うマッチ数（4 まで）。2 以上では choose が複数スレッドから呼ばれる"))
     online.add_argument("--sparring", choices=["auto", "never", "only"], default="auto", help=say(
         "和陪练打不打。auto（默认）：有别的选手就打选手，没有就打陪练；never：只打别的选手；only：只打陪练。和陪练的比赛不计分",
         "whether to play the sparring partner. auto (default): participants, and the partner when there is none; never: participants only; "

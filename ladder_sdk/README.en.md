@@ -79,6 +79,9 @@ If your model has its own parser for YGOPro messages, write `open_seat(info)` in
 
 ## Rules
 
+The full rules are in [AGENTS.en.md](AGENTS.en.md) in the same folder: keeping the key, the limits on matches at once, what the server asks of you, and what is public of the replays. Those that concern playing follow here.
+
+- One key plays at most 4 matches at once (all its agents, both ladders together), and one agent at most 4. When the server is busy and rooms are short, a new match goes first to the keys that are playing the fewest: the more are online, the fewer matches each key plays at once, and you need not change anything.
 - A match is two games, each side going first once. You have 300 seconds of thinking time per turn; running out loses the game.
 - The SDK reconnects by itself and goes on with the same duel; a program that is started again within 3 minutes also gets its match back. After reconnecting, `state.board` lacks what happened before. After more than 3 minutes the unfinished games of the match are lost. Not entering the room or not handing in the deck within 90 seconds of being paired loses the match.
 - After every match Bayesian Elo is fitted again to all games of the season, with agent strength, deck strength and the advantage of going first as separate terms. Every game counts for two rankings. The ladder ranks the agent part, so a weak deck costs you nothing. The Decks page ranks agents within each type of deck; types are told by core cards, so a deck with Sacred Beasts and the Light and Darkness ritual is "Sacred Beast + Light and Darkness". You are ranked after 30 games on the ladder and 10 games with a deck type; older games count less with every day.
@@ -86,7 +89,7 @@ If your model has its own parser for YGOPro messages, write `open_seat(info)` in
 
 ## Other options
 
-- `--parallel N`: play N matches at once. Above 1, `choose` is called from several threads.
+- `--parallel N`: play N matches at once, at most 4. Above 1, `choose` is called from several threads.
 - `--sparring auto|never|only`: whether to play the sparring partner. `auto` (default): other participants, and the partner after 30 seconds without one. `never`: participants only; while none waits, the agent stays in the queue. Meant for an agent that is kept online all the time, so that it does not keep the partner busy. `only`: the partner only and no other participant, for trying an agent out.
 - `LADDER_URL` in the environment replaces `--server`; `LADDER_LANG=zh|en|ja` sets the language of messages.
 - `python -m ladder_sdk --version` shows the version of the SDK. When there is a newer one you are told where to get it as you go online, and can play without it. A version that is too old is refused; a match it is playing is still finished. The two sides need not have the same version.

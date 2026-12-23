@@ -542,6 +542,40 @@ def test_all_replays_in_one_download(world, monkeypatch):
     scenario(world, body)
 
 
+def test_a_key_and_an_agent_play_four_matches_at_once_and_no_more(world, monkeypatch):
+    monkeypatch.setattr(service, "WAIT", 3)
+
+    async def body(t):
+        heavy, other, bot = await t.agent("H"), await t.agent("Q"), await t.agent("Bot")
+        t.store.db.execute("UPDATE accounts SET sparring=1 WHERE name='acc Bot'")  # the partner: an opponent for each slot, whoever asks
+        wait = lambda agent, slot, wish="only": t.post("/api/wait", {"entry": agent["entry"], "slot": slot, "deck": agent["deck"], "sparring": wish}, agent["key"])
+        partner = lambda count, first: [wait(bot, f"b{first + i}", "auto") for i in range(count)]
+        again = await t.post("/api/enter", {"ladder": "md", "agent": "H", "version": "1", "decks": [{"name": "deck H", "ydk": YDK}]}, heavy["key"])
+        assert again["limits"] == {"key": 4, "agent": 4} and (await t.get("/api/ladders/md"))["limits"] == {"key": 4, "agent": 4}
+        answers = await asyncio.gather(*(wait(heavy, f"s{i}") for i in range(5)), wait(other, "s"), *partner(6, 0))
+        mine = answers[:5]
+        assert sum(bool(answer["match"]) for answer in mine) == 4 and answers[5]["match"]
+        assert sum(bool(answer["match"]) for answer in answers[6:]) == 5  # the ladder's own partner plays as many as ask for it
+        waiting = next(answer for answer in mine if not answer["match"])
+        assert waiting["queue"]["limit"] == {"of": "key", "most": 4}  # the fifth slot of the key stays in the queue, and is told why
+        # the four count for the whole key: another agent of it, on the other ladder, waits too
+        second = await t.post("/api/enter", {"ladder": "ocg", "agent": "H2", "version": "1", "decks": [{"name": "deck H2", "ydk": YDK}]}, heavy["key"])
+        there = await t.agent("P", "ocg")
+        mine, theirs = await t.pair({**heavy, "entry": second["entry"], "deck": second["decks"][0]["digest"]}, there)
+        assert mine is None and theirs is None
+        # one of the four ends: now the key may begin one more
+        over = next(answer["match"]["id"] for answer in answers[:5] if answer["match"])
+        for number in (1, 2):
+            await t.event(over, number, "a", GOOD)
+        fifth, _ = await asyncio.gather(wait(heavy, "s9"), *partner(1, 10))
+        assert fifth["match"] and sum(match["a"] == heavy["entry"] or match["b"] == heavy["entry"] for match in t.store.playing()) == 4
+        # an agent has its own limit, which shows when the key's is higher
+        monkeypatch.setattr(pairing, "PER_KEY", 6)
+        sixth, _ = await asyncio.gather(wait(heavy, "s10"), *partner(1, 20))
+        assert sixth["match"] is None and sixth["queue"]["limit"] == {"of": "agent", "most": 4}
+    scenario(world, body, rooms=12)
+
+
 def test_ladders_do_not_mix_and_accounts_do_not_play_themselves(world, monkeypatch):
     monkeypatch.setattr(service, "WAIT", 2.5)
 
@@ -915,7 +949,7 @@ def test_the_queue_and_the_sparring_partner(world, monkeypatch):
         a, spar = await t.agent("A"), await t.agent("Bot")
         t.store.db.execute("UPDATE accounts SET sparring=1 WHERE name='acc Bot'")
         answer = await t.wait(a)
-        assert answer == {"match": None, "season": "open", "queue": {"waited": 1, "others": 0, "sparring": False, "busy": False, "playing": 0, "paused": False}} \
+        assert answer == {"match": None, "season": "open", "queue": {"waited": 1, "others": 0, "sparring": False, "busy": False, "playing": 0, "paused": False, "limit": None}} \
             or answer["queue"]["waited"] == 2
         bot = asyncio.create_task(t.wait(spar))
         t.ladder.set_switch("PAUSE", True)

@@ -3,6 +3,7 @@ also works when the service itself is down. The admin page shows what the last l
 
 import datetime
 import json
+import os
 from pathlib import Path
 import shutil
 import socket
@@ -71,6 +72,9 @@ def look(data, url, host, running, once):
     disk = shutil.disk_usage(data)
     if disk.used / (disk.used + disk.free) > DISK:
         faults["disk"] = f"磁盘只剩 {disk.free / 2**30:.1f} GB"
+    files = os.statvfs(data)  # replays are small: a disk can run out of files long before it is full
+    if files.f_files and 1 - files.f_favail / files.f_files > DISK:
+        faults["files"] = f"磁盘还能再放 {files.f_favail} 个文件，快到上限了"
     backups = [path.stat().st_mtime for path in (Path(data) / "backups").glob("ladder-*.sqlite3")]
     if time.time() - max(backups, default=0) > BACKUP and time.time() - (Path(data) / "account.secret").stat().st_mtime > BACKUP:
         faults["backup"] = "超过一天没有新的数据库备份"

@@ -81,7 +81,7 @@ sudo TEST=1 ROOMS=2 bash deploy/install.sh 公网IP ygo-model-duel-server目录 
 ## 日常
 
 - 审批、停用、查看和重发 key、暂停匹配、作废和恢复比赛、设置通知、改归类规则、开关赛季都在 `/admin`。命令行可用 `accounts`、`approve`、`disable`、`key`、`new-key`、`season-open`、`season-close`，其中账号用 `accounts` 列出的 ID 指定。
-- **通知**：在飞书、企业微信或钉钉群里加一个自定义机器人，把地址贴到管理页的“通知”里，关键词填“天梯”。有新注册时发一条；服务停了、网页打不开、证书剩不到 2 天、磁盘用掉 85%、一天没有新备份、定时任务失败、陪练账号启用着而陪练不在线时也会发，恢复后再发一条。整台虚机停机时它自己发不出消息。
+- **通知**：在飞书、企业微信或钉钉群里加一个自定义机器人，把地址贴到管理页的“通知”里，关键词填“天梯”。有新注册时发一条；服务停了、网页打不开、证书剩不到 2 天、磁盘空间或文件数用掉 85%、一天没有新备份、定时任务失败、陪练账号启用着而陪练不在线时也会发，恢复后再发一条。整台虚机停机时它自己发不出消息。
 - **异地备份**：在存放备份的机器上生成一把专用密钥，公钥交给虚机，然后每天拉一次。这把钥匙只能通过 rsync 读天梯的数据目录，再加一件事：告诉天梯自己已经存好了哪几包录像（`deploy/backup-door.sh`）。它不能登录，也读不到 `account.secret`。可以给几台机器各配一把：
 
   ```
@@ -90,11 +90,13 @@ sudo TEST=1 ROOMS=2 bash deploy/install.sh 公网IP ygo-model-duel-server目录 
   bash deploy/pull-backup.sh 公网IP id_ladder_backup known_hosts文件 存放目录      # 存放备份的机器，每天一次
   ```
 
-  拉到的东西都是压缩包：数据库是 `backups/ladder-日期.sqlite3.gz`，留 60 天；录像是 `replay-archive/NNNN.tar.gz`，一包一千场，一直保留。拉完会检查数据库是否完好、录像包和天梯列出的 SHA-256 是否一致；最新的数据库超过 30 小时就报错退出。
-- **录像的标签、打包和清理**：每晚的定时任务（`deploy/daily.sh`，实际干活的是 `ladder replays`）做三件事。
-  1. 把每个录像目录 `replays/NNNN`（第 NNNN 千场）打成压缩包，里面是录像和 `labels.jsonl`。标签每局一行，内容见 [设计](design.md) 第 6 节。一千场都打完满一天后打成 `replay-archive/NNNN.tar.gz`，以后不再改；还没到这一步的每晚重打一份 `NNNN.part.tar.gz`。
-  2. 更新 `replay-archive/SHA256SUMS`（打好的包的校验值）和 `ratings.json`（各赛季当晚的 Elo：agent 版本、它用每种卡组的 Elo、卡组类型的强度）。
-  3. 录像太满时，从最老的一千场删起。太满有两种情况：录像和包合计超过上限（默认 50 GB，在 `agent-ladder-daily.service` 里用 `Environment=REPLAY_LIMIT_GB=数字` 改），删到上限的 80% 为止；或者磁盘剩下的文件数（inode）不到一成，删到剩两成为止。只删备份机器已经确认存好的包；一个都删不了时任务报错，故障检查会报“定时任务失败”。删掉之后，对局照常列在页面上，注明“录像已归档”，录像到备份里找。
+  拉到的东西都是压缩包：数据库是 `backups/ladder-日期.sqlite3.gz`，留 60 天；录像是 `replay-archive/NNNN.tar.gz`，一包一千场，一直保留。拉完会检查数据库是否完好、录像包和天梯列出的 SHA-256 是否一致。有问题时它把能做的做完再报错退出：最新的数据库超过 30 小时；某个数据库损坏（改名为 `.bad` 留着，下次重新拉）；某个录像包和清单对不上。
+- **录像的标签、打包和清理**：每晚的定时任务（`deploy/daily.sh`，里面运行 `python -m ladder_server --data 数据目录 replays`）做三件事。
+  1. 把每个录像目录 `replays/NNNN`（第 NNNN 千场）打成压缩包，里面是录像和 `labels.jsonl`。标签每局一行，内容见 [设计](design.md) 第 6 节。一千场都打完满一天后打成 `replay-archive/NNNN.tar.gz`，以后不再改；还没到这一步的每晚重打一份 `NNNN.part.tar.gz`。打好包之后才迟到的录像（网关补发的）单独打成 `NNNN-1.tar.gz`、`NNNN-2.tar.gz`。
+  2. 更新 `replay-archive/SHA256SUMS`（打好的包的校验值）和 `ratings.json`（各赛季当晚的状态：agent 版本的 Elo、它用每种卡组的 Elo、卡组类型的强度，以及作废的比赛）。
+  3. 录像太满时，从最老的一千场删起。太满有两种情况：录像和包合计超过上限（默认 50 GB），删到上限的 80% 为止；或者磁盘剩下的文件数（inode）不到一成、而且占用的文件多半是录像，删到剩两成为止。一个目录只有在它的每个包备份机器都确认存好、目录里也没有包外的录像时才删；一个都删不了时任务报错，故障检查会报“定时任务失败”。删掉之后，对局照常列在页面上，注明“录像已归档”，录像到备份里找。
+
+  改上限用单元的附加配置，`install.sh` 更新时不会覆盖它：`sudo systemctl edit agent-ladder-daily.service`，写入 `[Service]` 和 `Environment=REPLAY_LIMIT_GB=数字` 两行。
 - **容量**（2026-12-23 在 4 核、7.7 GB 内存的虚机上实测）：
   - 同时进行的比赛数由安装时的 `ROOMS` 限制，满了就排队。每场比赛引擎占 45～90 MB 内存。
   - 双方都立即应答时，引擎主线程在 20 场左右吃满一个核，之后不出错，只是每局变慢；48 场正常；64 场引擎反复回收内存，对局速度减半；64 到 96 场之间引擎因 JavaScript 堆用尽（单元文件里 `--max-old-space-size=512`）崩溃，进行中的比赛全部丢失。

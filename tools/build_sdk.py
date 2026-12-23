@@ -7,7 +7,7 @@ from pathlib import Path
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-GUIDES = ("README.md", "README.en.md", "README.ja.md")
+GUIDES = ("README.md", "README.en.md", "README.ja.md", "AGENTS.md", "AGENTS.en.md", "AGENTS.ja.md")
 
 
 def contents():

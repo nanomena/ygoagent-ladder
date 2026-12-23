@@ -35,7 +35,7 @@ LONGEST = 3 * 3600
 AWAY = 10  # an agent that did not ask again for this long has left the queue
 FRESH = 3  # seconds a ranking is reused, so that many viewers cost one query
 BATCH = 200  # matches packed at a time, when all replays are downloaded
-LABELS = 5000  # matches whose labels are one file of that download
+LABELS = 1000  # matches whose labels are one file of that download
 REASONS = {0: "surrender", 1: "lp", 2: "deckout", 3: "timeout"}
 ART = "https://images.ygoprodeck.com/images/cards_cropped/{}.jpg"
 Z95 = 1.96
@@ -241,6 +241,7 @@ class Ladder:
         used = sdk.version(request)
         entry = self.store.enter(account["id"], season["id"], name, version, registered, used)
         return web.json_response({"entry": entry, "season": season["number"], "environment": environment.id, "update": sdk.NEWEST if sdk.older(used, sdk.NEWEST) else None,
+                                  "limits": {"key": pairing.PER_KEY, "agent": pairing.PER_AGENT},
                                   "decks": [{"name": d["name"], "digest": d["digest"]} for d in registered]})
 
     @staticmethod
@@ -416,7 +417,15 @@ class Ladder:
                 "others": sum(wish != "only" and self.wishes.get(name) != "only" and self.fits(entry, other) for name, other in others),
                 "sparring": any(other["sparring"] for _, other in others) and wish != "never"
                 and (wish == "only" or not self.patient(slot, entry, playing)),
-                "busy": wish != "only" and self.busy(entry, playing), "playing": len(playing), "paused": self.switch("PAUSE")}
+                "busy": wish != "only" and self.busy(entry, playing), "playing": len(playing), "paused": self.switch("PAUSE"),
+                "limit": self.limit(entry)}
+
+    def limit(self, entry):
+        """The limit that keeps this agent from a new match now, if one does: of its key or of the agent, and how many."""
+        load, held = self.loads()
+        if entry["sparring"] or self.left(entry, load, held) > 0:
+            return None
+        return {"of": "key", "most": pairing.PER_KEY} if held.get(entry["account"], 0) >= pairing.PER_KEY else {"of": "agent", "most": pairing.PER_AGENT}
 
     @staticmethod
     def fits(one, other):
@@ -444,6 +453,23 @@ class Ladder:
 
     # matches
 
+    def loads(self):
+        """{entry: matches it is playing now} and {account: those of all its agents}, over both ladders."""
+        load, held = {}, {}
+        for match in self.store.playing():
+            for side in "ab":
+                load[match[side]] = load.get(match[side], 0) + 1
+                account = self.store.entry(match[side])["account"]
+                held[account] = held.get(account, 0) + 1
+        return load, held
+
+    @staticmethod
+    def left(entry, load, held):
+        """How many more matches this agent may begin now. The ladder's own partner is there for all who ask."""
+        if entry["sparring"]:
+            return pairing.PER_KEY
+        return min(pairing.PER_KEY - held.get(entry["account"], 0), pairing.PER_AGENT - load.get(entry["id"], 0))
+
     def held(self):
         return self.switch("PAUSE") or time.time() < self.held_until
 
@@ -451,31 +477,30 @@ class Ladder:
         """Start matches while there are rooms and willing agents."""
         if self.held() or not self.waiting or not await self.engine_ready():  # also for one alone: it may be waiting for others to finish
             return
-        playing = self.store.playing()
-        rooms = self.config["max_rooms"] - len(playing)
-        load = {}
-        for match in playing:
-            for side in "ab":
-                load[match[side]] = load.get(match[side], 0) + 1
         for ladder in {entry["ladder"] for entry, *_ in self.waiting.values()}:
             season = self.store.season(ladder)
             if not season or season["status"] != "open":
                 continue
             counts = self.store.pair_games(season["id"])
-            while rooms > 0 and not self.held():  # opening a room takes time, so look again before each
+            while not self.held():  # opening a room takes time, so look again before each
+                load, held = self.loads()
+                rooms = self.config["max_rooms"] - sum(load.values()) // 2
+                if rooms <= 0:
+                    break
                 candidates, playing = [], self.running(season["id"])
                 for slot, (entry, deck, _, future) in self.waiting.items():
-                    if entry["season"] == season["id"] and not future.done() and self.resting.get(slot, 0) <= time.time():
+                    left = self.left(entry, load, held)
+                    if entry["season"] == season["id"] and not future.done() and self.resting.get(slot, 0) <= time.time() and left > 0:
                         games = self.store.one("SELECT games FROM entries WHERE id=?", entry["id"])["games"]
                         candidates.append(pairing.Waiting(slot, entry["id"], entry["account"], bool(entry["internal"]),
                                                           self.store.strength(entry["id"], deck["kind"]), games, load.get(entry["id"], 0),
                                                           bool(entry["sparring"]), time.time() - self.queued[slot][1],
                                                           pairing.SECOND if self.patient(slot, entry, playing) else pairing.PATIENCE,
-                                                          self.wishes.get(slot, "auto")))
-                pair = pairing.choose(candidates, counts, self.rng)
+                                                          self.wishes.get(slot, "auto"), held.get(entry["account"], 0), left))
+                tight = sum(not one.sparring for one in candidates) > 2 * rooms
+                pair = pairing.choose(candidates, counts, self.rng, tight)
                 if not pair or not await self.start(season, *pair):
                     break
-                rooms -= 1
 
     async def engine_up(self):
         try:
@@ -614,7 +639,10 @@ class Ladder:
         return self.data / "replays" / replays.folder(match) / f"{match}-{number}.yrp"
 
     def keep_replay(self, match, number, payload):
-        path = self.replay_path(match, number)
+        path, digest = self.replay_path(match, number), hashlib.sha256(payload).hexdigest()
+        if match // replays.FOLDER in self.store.archived() and self.store.one(
+                "SELECT 1 FROM games WHERE match=? AND number=? AND replay_sha256=?", match, number, digest):
+            return  # sent once more after its folder went to the backup: it is there, and is not kept here again
         if not path.exists():
             path.parent.mkdir(exist_ok=True)
             temporary = path.with_suffix(".part")
@@ -626,7 +654,7 @@ class Ladder:
         elif path.read_bytes() != payload:
             LOG.error("match %s game %s: another replay is already kept", match, number)
             return
-        self.store.set_replay(match, number, hashlib.sha256(payload).hexdigest(), len(payload))
+        self.store.set_replay(match, number, digest, len(payload))
 
     async def forfeit(self, match, loser):
         for number in range(1, GAMES + 1):
@@ -831,7 +859,7 @@ class Ladder:
         return {
             "list": environment.effective, "season": season["number"], "status": season["status"],
             "ends": season["ends"], "engine": self.engine, "matches": total, "playing": len(playing), "first_edge": round(season["first_edge"], 1),
-            "decay": season["decay"], "agents": agents,
+            "decay": season["decay"], "agents": agents, "limits": {"key": pairing.PER_KEY, "agent": pairing.PER_AGENT},
             "latest": self.match_views(latest)[0] if latest else None,
             "decks": [[kind["kind"], kind["name"]] for kind in kinds.values()]}
 
@@ -900,7 +928,8 @@ class Ladder:
     async def replay_archive(self, request):
         """The replays of all the matches with an agent and a deck type, the latest first, packed while they are sent.
         With them labels.jsonl, a line for each replay: who played, with which decks, who won, and the ratings. After
-        every LABELS matches a new file of labels begins (labels-2.jsonl, ...): a file of a zip is sent in one piece."""
+        every LABELS matches a new file of labels begins (labels-2.jsonl, ...): a file of a zip is sent in one piece,
+        and what waits for that is held here."""
         season = self.season_or_404(request)
         agent, kind = (whole(request.query.get(key, "")) for key in ("agent", "deck"))
         response = web.StreamResponse(headers={
@@ -920,7 +949,7 @@ class Ladder:
             nonlocal lines, labeled, files
             files += 1
             packed.writestr(zipfile.ZipInfo("labels.jsonl" if files == 1 else f"labels-{files}.jsonl", time.localtime()[:6]),
-                            archive.dumps(lines), zipfile.ZIP_DEFLATED)
+                            b"".join(lines), zipfile.ZIP_DEFLATED)
             lines, labeled = [], 0
 
         try:
@@ -930,10 +959,10 @@ class Ladder:
                     if not rows:
                         break
                     before = rows[-1]["id"]
-                    labels = {line["file"]: line for line in archive.labels(self.store, [row["id"] for row in rows])}
+                    labels = {line["file"]: archive.dumps([line]) for line in archive.labels(self.store, [row["id"] for row in rows])}
                     await asyncio.to_thread(add, [self.replay_path(row["id"], g["number"]) for row in rows for g in row["games"] if g["replay_sha256"]], labels)
                     labeled += len(rows)
-                    if labeled >= LABELS:
+                    if labeled >= LABELS and lines:
                         await asyncio.to_thread(label)
                 await response.write(out.take())
             if lines or not files:

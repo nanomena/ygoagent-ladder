@@ -157,6 +157,14 @@ def test_pairing():
     assert pairing.choose([late, spar], {}, rng) == ("late", "spar") and pairing.choose([spar, spar], {}, rng) is None
     alone = pairing.Waiting("alone", 1, 1, False, 1500, 5, waited=10 * pairing.SECOND, wish="never")  # it asked for participants only
     assert pairing.choose([alone, spar], {}, rng) is None and set(pairing.choose([alone, spar, w("y", 2, 2)], {}, rng)) == {"alone", "y"}
+    # when rooms are short, the accounts that play the fewest matches come first, on both sides of a match
+    light, heavy, middle = (pairing.Waiting(name, entry, entry, False, 1500, games, held=held) for name, entry, games, held in (
+        ("light", 11, 50, 0), ("heavy", 12, 0, 3), ("middle", 13, 10, 1)))
+    assert all(set(pairing.choose([heavy, middle, light], {}, rng, tight=True)) == {"light", "middle"} for _ in range(20))
+    assert any("heavy" in pairing.choose([heavy, middle, light], {}, rng) for _ in range(20))  # with rooms for all, the fewest games as before
+    twins = [pairing.Waiting(name, entry, 20, True, 1500, 0, left=left) for name, entry, left in (("one", 21, 1), ("two", 22, 1))]
+    assert pairing.choose(twins, {}, rng) is None  # two agents of one account: the match would be one more than it may play
+    assert set(pairing.choose([pairing.Waiting(w.slot, w.entry, 20, True, 1500, 0, left=2) for w in twins], {}, rng)) == {"one", "two"}
     keen = pairing.Waiting("keen", 3, 3, False, 1500, 0, wish="only")  # it asked for the partner only, and need not wait for it
     assert pairing.choose([keen, spar], {}, rng) == ("keen", "spar") and pairing.choose([keen, w("y", 2, 2)], {}, rng) is None
     assert pairing.choose([keen, alone], {}, rng) is None and set(pairing.choose([keen, w("x", 1, 1), w("y", 2, 2), spar], {}, rng)) == {"x", "y"}

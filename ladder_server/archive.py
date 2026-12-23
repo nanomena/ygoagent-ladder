@@ -1,13 +1,16 @@
-"""Replays for keeping: labels beside them, packed folders for the backup, and room made when the disk fills.
+"""Replays for keeping: packed with labels for the backup, and room made when the disk fills.
 
 The replays of matches N*1000 to N*1000+999 are in replays/NNNN. keep() is run every night. It packs each of these
 folders into replay-archive/NNNN.tar.gz once all its matches are a day old (a folder that still fills:
 NNNN.part.tar.gz, made anew each night). A pack has the replays and labels.jsonl, one line a game: who played, with
-which decks, who won, and the ratings. keep() lists the packs in SHA256SUMS and writes the ratings of every season as
-they are now to ratings.json. The machine that fetches the backup says which packs it holds (deploy/backup-door.sh). When replays and
-packs take more than the limit, or the disk has few files left to give (a replay is about a thousand bytes, so a disk
-runs out of files long before it is full), the oldest folders that the backup holds are removed here: their games
-stay listed, their replays are in the backup.
+which decks, who won, and the ratings. A pack never changes: a replay that comes after its folder was packed goes
+into a pack of its own, NNNN-1.tar.gz and so on. keep() lists the packs in SHA256SUMS and writes every season's
+ratings and void matches as they are now to ratings.json.
+
+The machine that fetches the backup says which packs it holds (deploy/backup-door.sh). When replays and packs take
+more than the limit, or the disk has few files left to give because of them (a replay is about a thousand bytes, so
+a disk runs out of files long before it is full), the oldest folders are removed here, each only if the backup holds
+every replay of it: their games stay listed, their replays are in the backup.
 """
 
 import hashlib
@@ -21,9 +24,10 @@ import time
 
 from . import replays
 
-SETTLED = 86400  # seconds after its last match before a folder is packed for good: a late replay still gets in
+SETTLED = 86400  # seconds after its last match before a folder is packed for good
 ROOM = 0.8  # of the limit: removing goes on until this much is used
 SPARE = 0.1  # of the files the disk can hold: with fewer free, folders are removed, until twice as many are free
+PACK = r"(\d{4,})(?:-(\d+))?\.tar\.gz"  # a folder's pack, and those of the replays that came after it
 
 
 class Full(Exception):
@@ -62,8 +66,10 @@ def labels(store, matches, now=None):
     def side(row, which):
         who, held, moved = entry(row[which]), deck(row["deck_" + which]), row["status"] == "done" and row["rated"]
         with_deck, deck_type = rated("entry_ratings", "entry", row[which], held["kind"]), rated("kind_ratings", "season", row["season"], held["kind"])
+        cards = json.loads(held["cards"])
         return {"agent": who["name"], "version": who["version"], "agent_id": who["agent"], "player": who["player"], "sparring": bool(who["sparring"]),
-                "deck": {"name": held["name"], "type": json.loads(held["type"]), "type_key": held["key"], "digest": held["digest"], **json.loads(held["cards"])},
+                "deck": {"name": held["name"], "type": json.loads(held["type"]), "type_key": held["key"], "digest": held["digest"],
+                         "main": cards["main"], "extra": cards["extra"]},
                 "elo_before": row["before_" + which] if moved else None, "elo_after": row["after_" + which] if moved else None,
                 "season_elo": who["elo"], "season_elo_error": who["error"], "season_games": who["games"],
                 "deck_elo": with_deck["elo"], "deck_elo_error": with_deck["error"], "deck_type_elo": deck_type["elo"]}
@@ -82,7 +88,8 @@ def labels(store, matches, now=None):
 
 
 def ratings(store, now=None):
-    """Every season's ratings as they are now: of each agent version, of it with each deck type, and of the deck types."""
+    """Every season as it is now: the ratings of each agent version, of it with each deck type, and of the deck types,
+    and the matches that are void. A pack's labels say how things were the night it was made; this says how they are."""
     seasons = []
     for season in store.all("SELECT * FROM seasons ORDER BY id"):
         agents = store.all("SELECT e.id AS entry, g.id AS agent_id, g.name AS agent, g.version, c.name AS player, c.sparring, e.elo, e.error, e.games "
@@ -93,8 +100,9 @@ def ratings(store, now=None):
                 "SELECT k.key, k.name, r.elo, r.error FROM entry_ratings r JOIN kinds k ON k.id=r.kind WHERE r.entry=? ORDER BY r.elo DESC", agent.pop("entry"))]
         types = [{"type_key": row["key"], "type": json.loads(row["name"]), "elo": row["elo"], "error": row["error"]} for row in store.all(
             "SELECT k.key, k.name, r.elo, r.error FROM kind_ratings r JOIN kinds k ON k.id=r.kind WHERE r.season=? ORDER BY r.elo DESC", season["id"])]
+        void = [row["id"] for row in store.all("SELECT id FROM matches WHERE season=? AND status='void' ORDER BY id", season["id"])]
         seasons.append({"ladder": season["ladder"], "season": season["number"], "environment": season["environment"], "status": season["status"],
-                        "first_edge": season["first_edge"], "agents": agents, "deck_types": types})
+                        "first_edge": season["first_edge"], "agents": agents, "deck_types": types, "void": void})
     return {"written": time.time() if now is None else now, "seasons": seasons}
 
 
@@ -109,95 +117,151 @@ def dumps(lines):
     return "".join(json.dumps(line, ensure_ascii=False, separators=(",", ":")) + "\n" for line in lines).encode()
 
 
-def pack(folder, target, lines, now):
-    """A folder's replays and the labels of its games, as one file."""
+def pack(folder, target, lines, now, seen, only=None):
+    """Replays of a folder, all or the named ones, and the labels of their games, as one file. seen: a time before
+    the folder was looked at. The pack is dated so: a replay that comes later leaves the folder newer than its packs."""
     draft, listed = target.with_name(target.name + ".new"), tarfile.TarInfo(f"{folder.name}/labels.jsonl")
     listed.size, listed.mtime = len(lines), int(now)
     with tarfile.open(draft, "w:gz") as out:
         for path in sorted(folder.glob("*.yrp")):
-            out.add(path, f"{folder.name}/{path.name}")
+            if only is None or path.name in only:
+                out.add(path, f"{folder.name}/{path.name}")
         out.addfile(listed, io.BytesIO(lines))
+    os.utime(draft, (seen, seen))
     os.replace(draft, target)
 
 
+def members(packs):
+    """The names of the replays in these packs."""
+    found = set()
+    for path in packs:
+        with tarfile.open(path) as packed:
+            found.update(name.rpartition("/")[2] for name in packed.getnames() if name.endswith(".yrp"))
+    return found
+
+
 def used(top):
-    return sum(path.lstat().st_blocks * 512 for path in top.rglob("*") if path.is_file()) if top.is_dir() else 0
+    """Bytes and files under a directory."""
+    sizes = [path.lstat().st_blocks * 512 for path in top.rglob("*") if path.is_file()] if top.is_dir() else []
+    return sum(sizes), len(sizes)
 
 
-def spare(path):
-    """The share of the files this disk can hold that is still free."""
+def inodes(path):
+    """How many files this disk can still take, and how many it can hold in all (0: it does not count them)."""
     disk = os.statvfs(path)
-    return disk.f_favail / disk.f_files if disk.f_files else 1.0
-
-
-def numbered(top, pattern):
-    """[(number, path)] of what is named so in a directory, in the order of the numbers."""
-    found = ((re.fullmatch(pattern, path.name), path) for path in top.iterdir()) if top.is_dir() else ()
-    return sorted((int(name[1]), path) for name, path in found if name)
+    return disk.f_favail, disk.f_files
 
 
 def held(path):
-    """{folder: {digests the backup said it holds}}."""
+    """{pack's name without .tar.gz: {digests the backup said it holds}}."""
     found = {}
     if path and Path(path).is_file():
         for line in Path(path).read_text(errors="replace").splitlines():
-            said = re.fullmatch(r"(\d{4,}) ([0-9a-f]{64})( \d+)?", line)
+            said = re.fullmatch(r"(\d{4,}(?:-\d+)?) ([0-9a-f]{64})( \d+)?", line)
             if said:
                 found.setdefault(said[1], set()).add(said[2])
     return found
 
 
 def keep(data, store, limit=None, holds=None, now=None):
-    """The night's work, see above. limit: bytes that replays and packs may take; without one nothing is removed.
-    holds: the file in which the backup says what it holds. Returns what was done, a line each; raises Full if too
-    much is left and the backup holds nothing more that could go."""
+    """The night's work, see above. limit: bytes that replays and packs may take; without one nothing is removed for
+    room. holds: the file in which the backup says what it holds. Returns what was done, a line each; raises Full if
+    too much is left and the backup holds nothing more that could go."""
     now = time.time() if now is None else now
     loose, packs = Path(data) / "replays", Path(data) / "replay-archive"
     packs.mkdir(exist_ok=True)
-    said, gone = [], store.archived()
+    said, gone, backup = [], store.archived(), held(holds)
+    sums = dict(reversed(line.split("  ", 1)) for line in (packs / "SHA256SUMS").read_text().splitlines()) if (packs / "SHA256SUMS").is_file() else {}
+    here = {}  # folder: its packs that are on this machine, the first one first
+    for path in sorted(packs.iterdir()):
+        name = re.fullmatch(PACK, path.name)
+        if name:
+            here.setdefault(int(name[1]), []).append(path)
     newest = store.one("SELECT MAX(id) AS n FROM matches")["n"] or 0
-    for number, folder in numbered(loose, r"(\d{4,})"):
-        whole, part = packs / f"{folder.name}.tar.gz", packs / f"{folder.name}.part.tar.gz"
-        if not folder.is_dir() or whole.exists() or number in gone:
-            continue
+    for number, folder in sorted((int(path.name), path) for path in loose.iterdir() if path.is_dir() and re.fullmatch(r"\d{4,}", path.name)) if loose.is_dir() else []:
+        whole, part, seen = packs / f"{folder.name}.tar.gz", packs / f"{folder.name}.part.tar.gz", time.time() - 1
         first = number * replays.FOLDER
         last = first + replays.FOLDER - 1
-        settled = newest > last and not store.one("SELECT 1 FROM matches WHERE id BETWEEN ? AND ? AND (status='playing' OR COALESCE(finished, created) > ?)",
-                                                 first, last, now - SETTLED)
-        pack(folder, whole if settled else part, dumps(labels(store, range(first, last + 1), now)), now)
-        if settled:
-            part.unlink(missing_ok=True)
-            said.append(f"packed {folder.name}")
+        if number not in gone and whole.name not in sums and not whole.exists():
+            settled = newest > last and not store.one("SELECT 1 FROM matches WHERE id BETWEEN ? AND ? AND (status='playing' OR COALESCE(finished, created) > ?)",
+                                                     first, last, now - SETTLED)
+            pack(folder, whole if settled else part, dumps(labels(store, range(first, last + 1), now)), now, seen)
+            if settled:
+                part.unlink(missing_ok=True)
+                here[number] = [whole]
+                said.append(f"packed {folder.name}")
+            continue
+        packed = here.get(number, [])
+        if packed and folder.stat().st_mtime <= max(path.stat().st_mtime for path in packed):
+            continue  # nothing came since
+        late = {path.name for path in folder.glob("*.yrp")} - members(packed)
+        if late:
+            after = max((int(name[2]) for name in (re.fullmatch(PACK, known) for known in sums) if name and int(name[1]) == number and name[2]), default=0)
+            more = packs / f"{folder.name}-{after + 1}.tar.gz"
+            lines = [line for line in labels(store, sorted({int(name.split("-")[0]) for name in late}), now) if line["file"] in late]
+            pack(folder, more, dumps(lines), now, seen, late)
+            sums[more.name] = hashlib.sha256(more.read_bytes()).hexdigest()  # at once: the next number is counted from this list
+            here.setdefault(number, []).append(more)
+            said.append(f"packed {more.name[:-len('.tar.gz')]}: {len(late)} replays that came after their folder was packed")
+        elif packed:
+            os.utime(packed[-1], (seen, seen))  # looked at, so that tomorrow it need not be
     put(packs / "ratings.json", json.dumps(ratings(store, now), ensure_ascii=False).encode())
-    sums = dict(reversed(line.split("  ", 1)) for line in (packs / "SHA256SUMS").read_text().splitlines()) if (packs / "SHA256SUMS").is_file() else {}
-    wholes = numbered(packs, r"(\d{4,})\.tar\.gz")
-    for _, whole in wholes:
-        if whole.name not in sums:
-            sums[whole.name] = hashlib.sha256(whole.read_bytes()).hexdigest()
+    for path in (path for found in here.values() for path in found):
+        if path.name not in sums:
+            sums[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
     put(packs / "SHA256SUMS", "".join(f"{digest}  {name}\n" for name, digest in sorted(sums.items())).encode())
-    size = used(loose) + used(packs)
+
+    def backed(path):
+        return sums[path.name] in backup.get(path.name[:-len(".tar.gz")], ())
+
+    def clear(number):
+        """Remove of a folder that is given up what the backup holds: those replays first, their packs last."""
+        folder, safe = loose / replays.folder(number * replays.FOLDER), [path for path in here.get(number, []) if backed(path)]
+        if folder.is_dir():
+            inside = members(safe)
+            for path in folder.glob("*.yrp"):
+                if path.name in inside:
+                    path.unlink()
+            if not any(folder.iterdir()):
+                folder.rmdir()  # else a replay is left that came late: its pack is made, and goes once the backup holds it
+        for path in safe:
+            path.unlink()
+            here[number].remove(path)
+
+    def weigh(number):
+        """Bytes and files of a folder and its packs."""
+        size, count = used(loose / replays.folder(number * replays.FOLDER))
+        return size + sum(path.lstat().st_blocks * 512 for path in here.get(number, [])), count + len(here.get(number, []))
+
+    for number in sorted(gone):  # what a removal left behind when it was stopped, and replays that came after it
+        if here.get(number):
+            clear(number)
+    (size, count), (more, files) = used(loose), used(packs)
+    size, count = size + more, count + files
 
     def full(removing):  # once removing has begun it goes on until there is room to spare
-        return limit is not None and (size > limit * (ROOM if removing else 1) or spare(packs) < SPARE * (2 if removing else 1))
+        if limit is None:
+            return False
+        free, most = inodes(packs)  # few files left counts only if replays are most of what the disk holds
+        short = free < most * SPARE * (2 if removing else 1) and count * 2 > most - free
+        return size > limit * (ROOM if removing else 1) or short
 
     if full(False):
-        backup = held(holds)
-        for number, whole in wholes:
+        for number in sorted(here):
             if not full(True):
                 break
-            name = whole.name[:-len(".tar.gz")]
-            if sums[whole.name] not in backup.get(name, ()):
+            folder, packed = loose / replays.folder(number * replays.FOLDER), list(here[number])
+            if number in gone or not packed or not all(backed(path) for path in packed):
                 continue
-            freed = used(loose / name) + whole.lstat().st_blocks * 512
-            store.archive(number, sums[whole.name], now)  # first: from here on the pages no longer offer these replays
-            for path in sorted((loose / name).iterdir()) if (loose / name).is_dir() else []:
-                path.unlink()
-            if (loose / name).is_dir():
-                (loose / name).rmdir()
-            whole.unlink()
-            size -= freed
-            said.append(f"removed {name}: the backup holds it")
+            if folder.is_dir() and {path.name for path in folder.glob("*.yrp")} - members(packed):
+                continue  # a replay that no pack has yet: tonight was too early for it
+            before = weigh(number)
+            store.archive(number, sums[packed[0].name], now)  # first: from here on the pages no longer offer these replays
+            clear(number)
+            size, count = size - before[0] + weigh(number)[0], count - before[1] + weigh(number)[1]
+            said.append(f"removed {folder.name}: the backup holds it")
         if full(False):
-            raise Full(f"replays take {size / 2 ** 30:.2f} GB of the {limit / 2 ** 30:.2f} GB they may, {spare(packs):.0%} of the disk's files are free, "
+            free, most = inodes(packs)
+            raise Full(f"replays take {size / 2 ** 30:.2f} GB of the {limit / 2 ** 30:.2f} GB they may, the disk can take {free} more files of {most}, "
                        "and the backup holds no packed folder that could go", said)
     return said

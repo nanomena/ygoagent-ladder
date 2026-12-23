@@ -13,7 +13,7 @@ door=/opt/agent-ladder/ladder/deploy/backup-door.sh
 home=/var/lib/ladder-backup
 id ladder-backup >/dev/null 2>&1 || useradd --system --create-home --home-dir "$home" --shell /bin/sh --groups ladder ladder-backup
 install -d -o ladder-backup -g ladder-backup -m 700 "$home/.ssh"
-install -d -o ladder-backup -g ladder -m 750 /var/lib/agent-ladder/held  # the backup writes what it holds, the ladder reads it
+install -d -o ladder-backup -g ladder -m 2750 /var/lib/agent-ladder/held  # the backup writes what it holds, the ladder reads it: files get its group
 keys=$home/.ssh/authorized_keys
 touch "$keys"
 { grep -vF " $body" "$keys" || true; printf 'restrict,command="%s" %s\n' "$door" "$key"; } > "$keys.new"  # the other keys stay as they are
