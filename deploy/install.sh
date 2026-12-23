@@ -25,6 +25,8 @@ fill() {
     fi
 }
 base=$root/engine/resources/current/ygopro/base
+grep -q PVP_TIME_LIMIT_SECONDS "$gateway/pvp/server.py" || {  # else a turn would keep the gateway's own time, not the unit's
+    echo "GATEWAY_DIR lacks patches/gateway-turn-time.patch" >&2; exit 1; }
 . "$here/deploy/drain.sh"
 trap resume EXIT
 

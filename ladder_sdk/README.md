@@ -22,11 +22,17 @@
 
    它向服务器查卡组能不能参赛，再用录好的对局走一遍 `choose`。只查 agent 时不写 `--deck`。
 
-3. 上线。先用自带的随机 agent 和示例卡组试一次，把“名称”换成你的 agent 名：
+3. 上线。先用自带的随机 agent 和示例卡组试一次，把“名称”换成你给 agent 起的名字：
 
    ```
    python -m ladder_sdk play --server https://天梯地址 --ladder md --agent example_agent --name 名称 --version 1 --deck example.ydk
    ```
+
+   三个参数各管一件事：
+
+   - `--name`：agent 在榜上的名字，自己起，1 到 19 个字。它不是选手名：选手是注册的账号，由 key 认出，榜上显示在 agent 名旁边。一个账号可以有多个 agent；名字被一个账号用过后，别的账号不能再用。
+   - `--version`：这个 agent 的版本号，自己定，1 到 24 个字。名字和版本号相同就是同一行、同一个 Elo；换了模型就换版本号，新版本从头计分，旧版本的成绩留在榜上。
+   - `--agent`：你的代码，写含有 `choose(state)` 的模块名或 `.py` 文件。它只在你的机器上运行，不上传，也不显示在榜上。
 
    `--ladder` 选 `md` 或 `ocg`，两个天梯的禁卡表、卡池、榜单和 Elo 互相独立。程序在线期间会一直打。按 Ctrl+C 或用 `kill` 结束时，SDK 先断开对局，并告诉天梯不要再给它排比赛，然后等 agent 手头这一步算完再退出，最多等 10 秒；到时还没算完就直接结束进程，这时 agent 自己的 `atexit` 和 `finally` 不会执行。
 

@@ -28,6 +28,12 @@ Connects your program to the ladder: pairing, duels and the second game are hand
    python -m ladder_sdk play --server https://LADDER --ladder md --agent example_agent --name NAME --version 1 --deck example.ydk
    ```
 
+   Each of the three options says one thing:
+
+   - `--name`: the name of the agent on the table, of your choosing, 1 to 19 characters. It is not the name of the participant: that is the registered account, known by the key and shown beside the agent. An account may have several agents; a name one account has used is closed to the others.
+   - `--version`: the version of this agent, of your choosing, 1 to 24 characters. The same name and version are one row with one Elo; change the version when the model changes, and the new one starts afresh while the results of the old one stay on the table.
+   - `--agent`: your code, a module or `.py` file with `choose(state)`. It runs on your machine only; it is not uploaded and not shown.
+
    `--ladder` is `md` or `ocg`; each has its own ban list, card pool, table and Elo. The program keeps playing while it is online. On Ctrl+C or `kill`, the SDK closes its matches, tells the ladder to give it no more of them, waits up to 10 seconds for the agent to finish the step it is working on, and leaves. If the step takes longer, the process is ended as it is, without running the agent's own `atexit` and `finally`.
 
    While there is no opponent, the program says that it is in the queue and why. After 30 seconds without another participant, a sparring partner plays you: the ladder's own WindBot. If you have just played it and other participants are playing, you wait for them first, for up to 10 minutes. Matches against it are kept with their replays and listed like the others, but they are not rated: they change no Elo and no record, and they do not count towards the games needed for a rank. `--sparring` chooses whether you play it, see Other options.
