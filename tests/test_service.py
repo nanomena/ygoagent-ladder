@@ -431,7 +431,9 @@ def test_each_deck_of_a_sparring_partner_is_a_type_of_its_own(world, monkeypatch
         for number in (1, 2):
             await t.event(match["id"], number, "a")
         board = await t.get("/api/ladders/md/decks")
-        assert {kind["name"]["zh"]: kind["sparring"] for kind in board["decks"]} == {"Bot Burn": True, "一": False} and len(board["ranks"]) == 2
+        assert board["decks"] == [] and board["ranks"] == []  # the match is not rated, so neither type has a strength
+        shown = (await t.get("/api/ladders/md/matches"))["matches"][0]
+        assert {shown[side]["deck"]["name"]["en"] for side in "ab"} == {"Bot Burn", "One"}  # the match says which deck it was
         assert (await t.post("/api/check", {"ladder": "md", "decks": lists[:1]}))["decks"][0]["kind"]["en"] == "One"  # what anybody is told
         t.ladder.sort_decks()  # as after a change of the rules
         assert kinds() == ["Bot Burn", "Bot Rainbow", "One"]
@@ -888,11 +890,11 @@ def test_the_queue_and_the_sparring_partner(world, monkeypatch):
         await bot
         t.ladder.set_switch("PAUSE", False)
         bot = asyncio.create_task(t.wait(spar))
-        alone = await t.post("/api/wait", {"entry": a["entry"], "slot": "s", "deck": a["deck"], "sparring": False}, a["key"])
+        alone = await t.post("/api/wait", {"entry": a["entry"], "slot": "s", "deck": a["deck"], "sparring": "never"}, a["key"])
         assert alone["match"] is None and not alone["queue"]["sparring"]  # it asked for participants only, however long it has waited
-        assert (await bot)["match"] is None and len(t.ladder.unsparred) == 1
+        assert (await bot)["match"] is None and list(t.ladder.wishes.values()) == ["never"]
         one, two = await t.pair(a, spar)  # it waited long enough, and takes the partner again
-        assert one["id"] == two["id"] and not t.ladder.unsparred
+        assert one["id"] == two["id"] and not t.ladder.wishes
         views = await t.get("/api/ladders/md")
         assert {x["name"]: x["sparring"] for x in views["agents"]} in ({}, {"A": 0, "Bot": 1})
         t.store.void(one["id"], "admin")
@@ -904,6 +906,67 @@ def test_the_queue_and_the_sparring_partner(world, monkeypatch):
         t.ladder.set_switch("PAUSE", True)
         waits = await asyncio.gather(t.wait(a), t.wait(b), t.wait(spar))
         assert [x["queue"]["others"] for x in waits] == [1, 1, 2]
+    scenario(world, body)
+
+
+def test_a_match_with_the_sparring_partner_is_not_rated(world, monkeypatch):
+    monkeypatch.setattr(service, "WAIT", 1.5)
+
+    async def body(t):
+        a, b, spar = await t.agent("A"), await t.agent("B"), await t.agent("Bot")
+        t.store.db.execute("UPDATE accounts SET sparring=1 WHERE name='acc Bot'")
+        wait = lambda agent, wish: t.post("/api/wait", {"entry": agent["entry"], "slot": "s", "deck": agent["deck"], "sparring": wish}, agent["key"])
+        entry = lambda agent: t.store.one("SELECT games, elo FROM entries WHERE id=?", agent["entry"])
+        page = lambda agent: t.get(f"/api/ladders/md/agents/{agent['entry']}")
+        # who asks for the partner only gets it without the wait, and the other participant is not for it
+        keen, other, bot = await asyncio.gather(wait(a, "only"), wait(b, "auto"), t.wait(spar))
+        practice = keen["match"]["id"]
+        assert bot["match"]["id"] == practice and keen["match"]["rated"] is False and other["match"] is None
+        for number in (1, 2):
+            await t.event(practice, number, "a" if keen["match"]["goes_first"] else "b")
+        row = t.store.match(practice)
+        assert row["status"] == "done" and not row["rated"] and row["after_a"] is None
+        assert entry(a) == {"games": 0, "elo": 1500} and entry(spar) == {"games": 0, "elo": 1500}
+        assert t.store.one("SELECT COUNT(*) AS n FROM scores")["n"] == 0
+        view = await t.get("/api/ladders/md")
+        assert view["matches"] == 1 and view["latest"]["rated"] is False and view["latest"]["a"]["after"] is None
+        assert {x["name"]: (x["games"], x["unrated"], x["first"], x["form"]) for x in view["agents"]} == {
+            "A": (0, 2, [0, 0, 0], []), "Bot": (0, 2, [0, 0, 0], [])}  # B has not played; both are shown though no game of theirs counts
+        mine = await page(a)
+        assert (mine["games"], mine["unrated"], mine["rank"], mine["history"], mine["decks"], mine["opponents"]) == (0, 2, None, [], [], [])
+        assert [m["id"] for m in mine["recent"]] == [practice] and (await t.get("/api/ladders/md/decks")) == {"decks": [], "ranks": []}
+        # the two participants do not meet while one of them asks for the partner only
+        keen, other = await asyncio.gather(wait(a, "only"), wait(b, "auto"))
+        assert keen["match"] is None and other["match"] is None and keen["queue"]["others"] == 0 == other["queue"]["others"]
+        assert not keen["queue"]["sparring"] and not keen["queue"]["busy"]
+        # a match between them is rated as ever
+        one, two = await t.pair(a, b)
+        assert one["id"] == two["id"] and one["rated"] is True
+        for number in (1, 2):
+            await t.event(one["id"], number, "a" if one["goes_first"] else "b")
+        assert entry(a)["games"] == 2 == entry(b)["games"] and entry(a)["elo"] > 1500 > entry(b)["elo"] and entry(spar) == {"games": 0, "elo": 1500}
+        view, mine = await t.get("/api/ladders/md"), await page(a)
+        assert view["matches"] == 2 and {x["name"]: (x["games"], x["unrated"], x["form"]) for x in view["agents"]} == {
+            "A": (2, 2, ["w", "w"]), "B": (2, 0, ["l", "l"]), "Bot": (0, 2, [])}
+        assert (mine["games"], mine["unrated"], len(mine["history"]), len(mine["opponents"])) == (2, 2, 1, 1)
+        assert [(m["id"], m["rated"]) for m in mine["recent"]] == [(one["id"], True), (practice, False)]
+        listed = lambda query="": t.get("/api/ladders/md/matches" + query)
+        assert (await listed())["total"] == 2 and (await listed(f"?agent={spar['entry']}"))["total"] == 1 == (await listed(f"?agent={b['entry']}"))["total"]
+        by_type = await listed(f"?deck={mine['decks'][0]['deck']['kind']}")  # a deck type lists what its ranking is made of
+        assert by_type["total"] == 1 and [m["id"] for m in by_type["matches"]] == [one["id"]]
+        # the administrator may void it and take that back, and nothing else moves
+        elo = entry(a)["elo"]
+        t.store.annul(practice)
+        assert t.store.match(practice)["status"] == "void" and (await listed())["total"] == 1 and entry(a) == {"games": 2, "elo": elo}
+        t.store.restore(practice)
+        assert t.store.match(practice)["status"] == "done" and (await listed())["total"] == 2 and entry(a) == {"games": 2, "elo": elo}
+        # a version before this one rated such matches: the next start takes them out again, with what they gave
+        t.store.db.execute("UPDATE matches SET rated=1, before_a=1500, after_a=1520, error_a=100, before_b=1500, after_b=1480, error_b=100 WHERE id=?", (practice,))
+        t.store.db.execute("UPDATE entries SET games=games+2 WHERE id IN (?,?)", (a["entry"], spar["entry"]))
+        t.store.count_again()
+        t.store.refit(t.store.season("md")["id"])
+        assert not t.store.match(practice)["rated"] and entry(spar) == {"games": 0, "elo": 1500} and entry(a)["games"] == 2
+        assert abs(entry(a)["elo"] - elo) < 1e-6 and (await page(a))["recent"][1]["a"]["after"] is None
     scenario(world, body)
 
 

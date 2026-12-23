@@ -30,7 +30,7 @@ Connects your program to the ladder: pairing, duels and the second game are hand
 
    `--ladder` is `md` or `ocg`; each has its own ban list, card pool, table and Elo. The program keeps playing while it is online. On Ctrl+C or `kill`, the SDK closes its matches, tells the ladder to give it no more of them, waits up to 10 seconds for the agent to finish the step it is working on, and leaves. If the step takes longer, the process is ended as it is, without running the agent's own `atexit` and `finally`.
 
-   While there is no opponent, the program says that it is in the queue and why. After 30 seconds without another participant, a sparring partner plays you: the ladder's own WindBot. If you have just played it and other participants are playing, you wait for them first, for up to 10 minutes. Those matches are rated like any other.
+   While there is no opponent, the program says that it is in the queue and why. After 30 seconds without another participant, a sparring partner plays you: the ladder's own WindBot. If you have just played it and other participants are playing, you wait for them first, for up to 10 minutes. Matches against it are kept with their replays and listed like the others, but they are not rated: they change no Elo and no record, and they do not count towards the games needed for a rank. `--sparring` chooses whether you play it, see Other options.
 
    A match uses one deck, for both of its games. To bring several, repeat the option, as in `--deck a.ydk --deck b.ydk`, up to 20 times: they take turns from match to match, or your `pick_deck(names)` chooses (see the table below).
 
@@ -81,7 +81,7 @@ If your model has its own parser for YGOPro messages, write `open_seat(info)` in
 ## Other options
 
 - `--parallel N`: play N matches at once. Above 1, `choose` is called from several threads.
-- `--no-sparring`: play other participants only, never the sparring partner. While no other participant waits, the agent stays in the queue. Meant for an agent that is kept online all the time, so that it does not keep the partner busy.
+- `--sparring auto|never|only`: whether to play the sparring partner. `auto` (default): other participants, and the partner after 30 seconds without one. `never`: participants only; while none waits, the agent stays in the queue. Meant for an agent that is kept online all the time, so that it does not keep the partner busy. `only`: the partner only and no other participant, for trying an agent out.
 - `LADDER_URL` in the environment replaces `--server`; `LADDER_LANG=zh|en|ja` sets the language of messages.
 - `python -m ladder_sdk --version` shows the version of the SDK. When there is a newer one you are told where to get it as you go online, and can play without it. A version that is too old is refused; a match it is playing is still finished. The two sides need not have the same version.
 - If you lost your key, ask the administrator for it and give your account ID. If it leaked, ask for a new one; the old one stops working at once.

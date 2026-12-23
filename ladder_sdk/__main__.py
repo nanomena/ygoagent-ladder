@@ -78,8 +78,8 @@ class Picker:
 class Queue:
     """Says why no match comes: at the first answer, whenever the reason changes, and every five minutes."""
 
-    def __init__(self):
-        self.said, self.until = None, 0
+    def __init__(self, sparring="auto"):
+        self.said, self.until, self.sparring = None, 0, sparring
 
     def __call__(self, queue):
         reason = queue["paused"], bool(queue["others"]), queue["sparring"], queue["busy"]
@@ -92,8 +92,14 @@ class Queue:
             why = "管理员暂停了匹配，恢复后自动开始", "matchmaking is paused by the administrator and will go on by itself", "管理者がマッチングを一時停止しています。再開後、自動で始まります"
         elif queue["others"]:
             why = f"另有 {queue['others']} 个 agent 在等，正在安排房间", f"{queue['others']} more waiting, a room comes next", f"ほかに {queue['others']} 体が待機中です。ルームを準備しています"
+        elif queue["sparring"] and self.sparring == "only":
+            why = "马上由陪练来打（不计分）", "the sparring partner comes next (not rated)", "まもなく練習相手と対戦します（レートには反映されません）"
         elif queue["sparring"]:
-            why = "没有别的选手在等，马上由陪练来打", "no other participant is waiting, a sparring partner comes next", "ほかの参加者がいないため、まもなく練習相手と対戦します"
+            why = ("没有别的选手在等，马上由陪练来打（不计分）", "no other participant is waiting, the sparring partner comes next (not rated)",
+                   "ほかの参加者がいないため、まもなく練習相手と対戦します（レートには反映されません）")
+        elif self.sparring == "only":
+            why = ("陪练正在打别的比赛，或者不在线，空出来就开打", "the sparring partner is playing others or is offline; your match comes when it is free",
+                   "練習相手は対戦中かオフラインです。空きしだい始まります")
         elif queue["busy"]:
             why = "别的选手正在比赛，等他们打完就开打", "the other participants are playing; your match comes when they finish", "ほかの参加者は対戦中です。終わりしだい始まります"
         else:
@@ -185,11 +191,12 @@ def run_slot(lobby, args, entry, picker, module, cards, slot, seats):
 
 def play_slot(lobby, args, entry, picker, module, cards, slot, seats):
     from .duel import Match
-    failures, last, done, wanted, tell, stop = 0, None, None, picker(), Queue(), seats.stop
+    sparring = getattr(args, "sparring", "auto")
+    failures, last, done, wanted, tell, stop = 0, None, None, picker(), Queue(sparring), seats.stop
     while not stop.is_set():
         try:
             with seats.outside(slot):
-                answer = lobby.wait(entry, slot, wanted, done, not getattr(args, "no_sparring", False))
+                answer = lobby.wait(entry, slot, wanted, done, sparring)
         except LobbyError as problem:
             log(say(f"天梯拒绝了请求：{problem}", f"the ladder refused: {problem}", f"ラダーに拒否されました：{problem}"))
             stop.set()
@@ -203,9 +210,10 @@ def play_slot(lobby, args, entry, picker, module, cards, slot, seats):
                 tell(answer["queue"])
             continue
         if match["id"] != last:
-            failures, last, tell = 0, match["id"], Queue()
-            log(say(f"第 {match['id']} 场，使用 {match['deck']['name']}", f"match {match['id']} with {match['deck']['name']}", 
-                    f"第 {match['id']} マッチ、使用デッキ {match['deck']['name']}"))
+            failures, last, tell = 0, match["id"], Queue(sparring)
+            unrated = ("（对陪练，不计分）", " (against the sparring partner, not rated)", "（練習相手と対戦、レートには反映されません）") if match.get("rated") is False else ("", "", "")
+            log(say(f"第 {match['id']} 场，使用 {match['deck']['name']}{unrated[0]}", f"match {match['id']} with {match['deck']['name']}{unrated[1]}",
+                    f"第 {match['id']} マッチ、使用デッキ {match['deck']['name']}{unrated[2]}"))
         def finished(result, number=match["id"]):
             outcome = ("胜", "won", "勝ち") if result.won else ("平", "drew", "引き分け") if result.won is None else ("负", "lost", "負け")
             log(say(f"第 {number} 场：{outcome[0]}，{result.turns} 回合", f"match {number}: {outcome[1]} in {result.turns} turns",
@@ -251,9 +259,12 @@ def play(args):
     log(say(f"已报名 {args.ladder} {season}：{args.name} {args.version}，卡组 {names}",
             f"entered {args.ladder} {season}: {args.name} {args.version}, decks {names}",
             f"{args.ladder} {season}に参加しました：{args.name} {args.version}、デッキ {names}"))
-    if args.no_sparring:
-        log(say("只和别的选手打，不和陪练打（--no-sparring）。没有人在等时会一直排队。", "playing other participants only, never the sparring partner (--no-sparring); it waits while nobody else does.",
-                "ほかの参加者とだけ対戦し、練習相手とは対戦しません（--no-sparring）。相手がいない間は待ち続けます。"))
+    if args.sparring == "never":
+        log(say("只和别的选手打，不和陪练打（--sparring never）。没有人在等时会一直排队。", "playing other participants only, never the sparring partner (--sparring never); it waits while nobody else does.",
+                "ほかの参加者とだけ対戦し、練習相手とは対戦しません（--sparring never）。相手がいない間は待ち続けます。"))
+    elif args.sparring == "only":
+        log(say("只和陪练打，不和别的选手打（--sparring only）。和陪练的比赛不计分。", "playing the sparring partner only, no other participant (--sparring only). Matches against it are not rated.",
+                "練習相手とだけ対戦し、ほかの参加者とは対戦しません（--sparring only）。練習相手とのマッチはレートに反映されません。"))
     newest = entered.get("update")
     if newest:
         log(say(f"SDK 有新版 {newest}，现在用的是 {__version__}，可以继续比赛。下载：{lobby.url}/files/sdk.zip",
@@ -337,8 +348,11 @@ def main():
     online.add_argument("--key-file", default="key.txt")
     online.add_argument("--parallel", type=int, default=1, help=say("同时打几场；大于 1 时 choose 会被多个线程调用", "matches at once; above 1, choose is called from several threads", 
                         "同時に行うマッチ数。2 以上では choose が複数スレッドから呼ばれる"))
-    online.add_argument("--no-sparring", action="store_true", help=say("只和别的选手打，不和陪练打", "play other participants only, never the sparring partner",
-                                                                       "ほかの参加者とだけ対戦し、練習相手とは対戦しない"))
+    online.add_argument("--sparring", choices=["auto", "never", "only"], default="auto", help=say(
+        "和陪练打不打。auto（默认）：有别的选手就打选手，没有就打陪练；never：只打别的选手；only：只打陪练。和陪练的比赛不计分",
+        "whether to play the sparring partner. auto (default): participants, and the partner when there is none; never: participants only; "
+        "only: the partner only. Matches against the partner are not rated",
+        "練習相手と対戦するか。auto（既定）：参加者がいれば参加者と、いなければ練習相手と。never：参加者とだけ。only：練習相手とだけ。練習相手とのマッチはレートに反映されません"))
     for command in (register, online, tested):
         command.add_argument("--server", default=SERVER, required=not SERVER and command is not tested, help=say("天梯网址", "ladder address", "ラダーの URL"))
         command.add_argument("--ca-file", help=say("自签证书文件", "CA file for a private certificate", "自己署名証明書のファイル"))

@@ -20,17 +20,18 @@ class Waiting:
     sparring: bool = False  # one of the ladder's own agents: it plays those who find nobody else, and never another of its kind
     waited: float = 0
     patience: float = PATIENCE
-    spars: bool = True  # False: it asked to meet participants only, and waits for one however long that takes
+    wish: str = "auto"  # "never": it asked to meet participants only, and waits for one however long that takes; "only": the partner only
 
 
 def choose(waiting, pair_games, rng):
     """(slot, slot) or None. The agent with the fewest games goes first; its opponent is likely to be close
-    in rating, with a floor so that distant agents still meet and the season stays connected."""
-    order = sorted((w for w in waiting if not w.sparring), key=lambda w: (w.games + 2 * w.load, rng.random()))
+    in rating, with a floor so that distant agents still meet and the season stays connected. Who asked for the
+    partner only comes after all others: the partner is first for those who found nobody."""
+    order = sorted((w for w in waiting if not w.sparring), key=lambda w: (w.wish == "only", w.games + 2 * w.load, rng.random()))
     for one in order:
-        others = [w for w in order if w.entry != one.entry
+        others = [w for w in order if w.entry != one.entry and "only" not in (one.wish, w.wish)
                   and (w.account != one.account or (one.internal and w.internal))]
-        if not others and one.spars and one.waited >= one.patience:
+        if not others and one.wish != "never" and (one.wish == "only" or one.waited >= one.patience):
             others = [w for w in waiting if w.sparring]
         if not others:
             continue

@@ -107,9 +107,12 @@ class Store:
             for table, column, kind in (("accounts", "key_seed", "TEXT NOT NULL DEFAULT ''"),
                                         ("agents", "sdk", "TEXT NOT NULL DEFAULT ''"),  # version it last went online with
                                         ("accounts", "sparring", "INTEGER NOT NULL DEFAULT 0"),  # the ladder's own agents, for when nobody else waits
-                                        ("accounts", "told", "INTEGER NOT NULL DEFAULT 0")):  # the administrator got a message about it
+                                        ("accounts", "told", "INTEGER NOT NULL DEFAULT 0"),  # the administrator got a message about it
+                                        ("matches", "rated", "INTEGER NOT NULL DEFAULT 1")):  # 0: against the sparring partner; no rating learns of it
                 if column not in {row["name"] for row in self.all(f"PRAGMA table_info({table})")}:
                     self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+            for side in "ab":  # the matches no rating counts are in no score: these find them, and count them, without a walk
+                self.db.execute(f"CREATE INDEX IF NOT EXISTS matches_unrated_{side} ON matches(season, {side}) WHERE status='done' AND rated=0")
         self.secret = own_secret(Path(path).with_name("account.secret"))
 
     def all(self, sql, *values):
@@ -298,8 +301,8 @@ class Store:
 
     # matches
 
-    def create_match(self, season, a, b, deck_a, deck_b, slot_a, slot_b, seeds, engine):
-        """The number of the new match; None if the season is no longer open."""
+    def create_match(self, season, a, b, deck_a, deck_b, slot_a, slot_b, seeds, engine, rated=True):
+        """The number of the new match; None if the season is no longer open. rated: False for a match that no rating counts."""
         now = time.time()
         with self.transaction():
             if self.one("SELECT status FROM seasons WHERE id=?", season)["status"] != "open":
@@ -307,9 +310,9 @@ class Store:
             for deck in (deck_a, deck_b):
                 self.db.execute("UPDATE decks SET used=? WHERE id=?", (now, deck))
             return self.db.execute(
-                "INSERT INTO matches(season, a, b, deck_a, deck_b, slot_a, slot_b, seeds, engine, status, created) "
-                "VALUES(?,?,?,?,?,?,?,?,?,'playing',?)",
-                (season, a, b, deck_a, deck_b, slot_a, slot_b, json.dumps(seeds), engine, now)).lastrowid
+                "INSERT INTO matches(season, a, b, deck_a, deck_b, slot_a, slot_b, seeds, engine, status, created, rated) "
+                "VALUES(?,?,?,?,?,?,?,?,?,'playing',?,?)",
+                (season, a, b, deck_a, deck_b, slot_a, slot_b, json.dumps(seeds), engine, now, int(bool(rated)))).lastrowid
 
     def set_session(self, match, session, codes):
         self.db.execute("UPDATE matches SET session=?, codes=? WHERE id=?", (session, json.dumps(codes), match))
@@ -353,8 +356,10 @@ class Store:
                         (sha256, size, match, number))
 
     def _finish(self, row, now):
-        before = {side: self.one("SELECT elo FROM entries WHERE id=?", row[side])["elo"] for side in "ab"}
         self.db.execute("UPDATE matches SET status='done', finished=? WHERE id=?", (now, row["id"]))
+        if not row["rated"]:  # kept and shown with its replays; the ratings, the results and the games of an entry are as before
+            return
+        before = {side: self.one("SELECT elo FROM entries WHERE id=?", row[side])["elo"] for side in "ab"}
         for side in "ab":
             self.db.execute("UPDATE entries SET games=games+? WHERE id=?", (GAMES, row[side]))
         self._count("m.id=?", row["id"])
@@ -389,6 +394,8 @@ class Store:
         if self.one("SELECT status FROM seasons WHERE id=?", row["season"])["status"] == "closed":
             raise Refused("这个赛季已经结束，成绩不能再改", "this season is over, its results are final", "このシーズンは終了しており、成績は変更できません")
         self.db.execute("UPDATE matches SET status=?, void_reason=? WHERE id=?", ("done", None, row["id"]) if sign > 0 else ("void", "admin", row["id"]))
+        if not row["rated"]:
+            return
         for side in "ab":
             self.db.execute("UPDATE entries SET games=games+? WHERE id=?", (sign * GAMES, row[side]))
         a, b = row["a"], row["b"]
@@ -397,14 +404,14 @@ class Store:
         self._refit(row["season"], time.time())
 
     def _count(self, which, *values):
-        """Add the games of these matches to the scores."""
+        """Add the games of these matches to the scores. A match that is not rated is in no score."""
         key = ("season", "first", "first_kind", "second", "second_kind")
         for new in self.all(
                 "SELECT m.season, s.decay, CASE g.first WHEN 'a' THEN m.a ELSE m.b END AS first, CASE g.first WHEN 'a' THEN da.kind ELSE db.kind END AS first_kind, "
                 "CASE g.first WHEN 'a' THEN m.b ELSE m.a END AS second, CASE g.first WHEN 'a' THEN db.kind ELSE da.kind END AS second_kind, "
                 "CAST((g.finished + ?) / ? AS INTEGER) AS day, SUM(g.winner=g.first) AS wins, SUM(g.winner='draw') AS draws, COUNT(*) AS games "
                 "FROM matches m JOIN seasons s ON s.id=m.season JOIN games g ON g.match=m.id JOIN decks da ON da.id=m.deck_a "
-                f"JOIN decks db ON db.id=m.deck_b WHERE {which} GROUP BY 1, 3, 4, 5, 6, 7", rating.DAY_OFFSET, rating.DAY, *values):
+                f"JOIN decks db ON db.id=m.deck_b WHERE m.rated AND ({which}) GROUP BY 1, 3, 4, 5, 6, 7", rating.DAY_OFFSET, rating.DAY, *values):
             place = [new[name] for name in key]
             old = self.one(f"SELECT * FROM scores WHERE {' AND '.join(name + '=?' for name in key)}", *place) or {
                 "wins": 0, "draws": 0, "games": 0, "day": new["day"], "score": 0.0, "weight": 0.0}
@@ -420,6 +427,12 @@ class Store:
             self._count_again()
 
     def _count_again(self):
+        # a version that rated the matches of the sparring partner may have made some; a closed season stays as it ended
+        running = "season IN (SELECT id FROM seasons WHERE status != 'closed')"
+        partner = "SELECT e.id FROM entries e JOIN agents g ON g.id=e.agent JOIN accounts c ON c.id=g.account WHERE c.sparring"
+        self.db.execute(f"UPDATE matches SET rated=0 WHERE rated AND {running} AND (a IN ({partner}) OR b IN ({partner}))")
+        played = " + ".join(f"(SELECT COUNT(*) FROM matches WHERE {side}=entries.id AND status='done' AND rated)" for side in "ab")
+        self.db.execute(f"UPDATE entries SET games=? * ({played}) WHERE {running}", (GAMES,))
         self.db.execute("DELETE FROM scores")
         self._count("m.status='done'")
 
@@ -472,14 +485,15 @@ class Store:
 
     def form(self, entry, games=10):
         """The last results of an entry, the oldest first: w, d or l."""
-        last = " UNION ALL ".join(f"SELECT * FROM (SELECT id, '{side}' AS side FROM matches WHERE {side}=? AND status='done' ORDER BY id DESC LIMIT ?)"
+        last = " UNION ALL ".join(f"SELECT * FROM (SELECT id, '{side}' AS side FROM matches WHERE {side}=? AND status='done' AND rated ORDER BY id DESC LIMIT ?)"
                                   for side in "ab")
         rows = self.all(f"SELECT CASE g.winner WHEN 'draw' THEN 'd' WHEN m.side THEN 'w' ELSE 'l' END AS result FROM ({last}) m "
                         "JOIN games g ON g.match=m.id ORDER BY m.id DESC, g.number DESC LIMIT ?", entry, games, entry, games, games)
         return [row["result"] for row in reversed(rows)]
 
     def matches(self, season, entry=None, kind=None, before=None, limit=20):
-        """How many finished matches there are with this agent and deck type, and the latest of them."""
+        """How many finished matches there are with this agent and deck type, and the latest of them. Those that are
+        not rated are among them, but not under a deck type: the types are ranked, and those matches are no part of it."""
         played, where = ["season=?"], ["status='done'"]
         counted, values = [season], []
         if entry:
@@ -491,6 +505,10 @@ class Store:
             where.append("(deck_a IN (SELECT id FROM decks WHERE kind=?) OR deck_b IN (SELECT id FROM decks WHERE kind=?))")
             values += [kind, kind]
         total = self.one("SELECT COALESCE(SUM(games), 0) AS n FROM scores WHERE " + " AND ".join(played), *counted)["n"] // GAMES
+        if kind:
+            where.append("rated")
+        else:
+            total += sum(self.unrated(season, entry).values()) // GAMES // (1 if entry else 2)
         if not total:
             return 0, []
         if before:
@@ -505,7 +523,16 @@ class Store:
             row["games"] = self.all("SELECT * FROM games WHERE match=? ORDER BY number", row["id"])
         return total, rows
 
+    def unrated(self, season, entry=None):
+        """{entry: games it finished that no rating counts}, for a season or for one entry of it."""
+        out = {}
+        for side in "ab":
+            for row in self.all(f"SELECT {side} AS entry, COUNT(*) AS n FROM matches WHERE season=? AND status='done' AND rated=0 "
+                                f"{'AND ' + side + '=?' if entry else ''} GROUP BY 1", season, *([entry] if entry else [])):
+                out[row["entry"]] = out.get(row["entry"], 0) + GAMES * row["n"]
+        return out
+
     def history(self, entry):
         return self.all("SELECT CASE a WHEN ? THEN after_a ELSE after_b END AS elo, CASE a WHEN ? THEN error_a ELSE error_b END "
-                        "AS error, finished FROM matches WHERE status='done' AND (a=? OR b=?) ORDER BY finished, id",
+                        "AS error, finished FROM matches WHERE status='done' AND rated AND (a=? OR b=?) ORDER BY finished, id",
                         entry, entry, entry, entry)

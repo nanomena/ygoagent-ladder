@@ -72,9 +72,10 @@ class Lobby:
     def enter(self, ladder, agent, version, decks):
         return self.patiently("/api/enter", {"ladder": ladder, "agent": agent, "version": version, "decks": decks})
 
-    def wait(self, entry, slot, deck, done=None, sparring=True):
+    def wait(self, entry, slot, deck, done=None, sparring="auto"):
         """done: the match just played here; the server may learn of its end a little later than the agents do.
-        sparring: False to meet participants only, and never the ladder's sparring partner."""
+        sparring: "auto" to meet participants, and the ladder's sparring partner when there is none; "never" for
+        participants only; "only" for the partner only."""
         return self.patiently("/api/wait", {"entry": entry, "slot": slot, "deck": deck, "done": done, "sparring": sparring})
 
     def leave(self, slots):
