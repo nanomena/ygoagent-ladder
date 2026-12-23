@@ -8,14 +8,18 @@
 # WINDBOT=DIR (made by bots/build-windbot.sh; needs Mono) also installs or updates the sparring partner. Without it an
 # installed one stays as it is, and one whose service was disabled stays off.
 # Expects Node in /opt/node, certbot in /opt/certbot, nginx and sqlite3. Data and keys are never overwritten.
+# ROOMS=N: matches at once. Without it an update keeps the number that is installed; a first install takes 6.
 # An update pauses matchmaking, waits for the running matches and backs up the database first.
 set -euo pipefail
-host=$1 gateway=$2 engine=${3:-} rooms=${ROOMS:-6}
+host=$1 gateway=$2 engine=${3:-}
 here=$(cd "$(dirname "$0")/.." && pwd)
 name=agent-ladder test= units=(engine gateway web daily cert watch windbot)
 if [ -n "${TEST:-}" ]; then
     name=agent-ladder-test test=--test units=(engine gateway web windbot)
 fi
+rooms=${ROOMS:-$(sed -n 's/.* --max-rooms \([0-9][0-9]*\).*/\1/p' "/etc/systemd/system/$name-web.service" 2>/dev/null | head -1 || true)}
+rooms=${rooms:-6}
+[[ $rooms =~ ^[1-9][0-9]*$ ]] || { echo "ROOMS must be a number above 0: $rooms" >&2; exit 1; }
 root=/opt/$name state=/var/lib/$name etc=/etc/$name windbot=${WINDBOT:-}
 [ -n "$windbot" ] || [ ! -d "$root/windbot" ] || windbot=installed
 fill() {
