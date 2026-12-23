@@ -804,7 +804,7 @@ class Ladder:
         playing = [m for m in self.store.playing() if m["season"] == season["id"]]
         busy = {m[side] for m in playing for side in "ab"}
         agents, unrated = [], self.store.unrated(season["id"])
-        for row in self.entries("e.season=? ORDER BY e.elo DESC", season["id"]):
+        for row in self.entries("e.season=? ORDER BY e.games=0, e.elo DESC", season["id"]):  # who has no rated game has no Elo to stand by
             if not row["games"] and row["id"] not in waiting | busy | set(unrated):
                 continue
             played = results.get(row["id"], {})

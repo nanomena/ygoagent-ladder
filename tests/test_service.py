@@ -980,6 +980,7 @@ def test_a_match_with_the_sparring_partner_is_not_rated(world, monkeypatch):
         view, mine = await t.get("/api/ladders/md"), await page(a)
         assert view["matches"] == 2 and {x["name"]: (x["games"], x["unrated"], x["form"]) for x in view["agents"]} == {
             "A": (2, 2, ["w", "w"]), "B": (2, 0, ["l", "l"]), "Bot": (0, 2, [])}
+        assert [x["name"] for x in view["agents"]] == ["A", "B", "Bot"]  # who has no rated game comes last, not at 1500 between the others
         assert (mine["games"], mine["unrated"], len(mine["history"]), len(mine["opponents"])) == (2, 2, 1, 1)
         assert [(m["id"], m["rated"]) for m in mine["recent"]] == [(one["id"], True), (practice, False)]
         listed = lambda query="": t.get("/api/ladders/md/matches" + query)
