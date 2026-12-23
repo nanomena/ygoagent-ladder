@@ -172,11 +172,12 @@ def keep(data, store, limit=None, holds=None, now=None):
     packs.mkdir(exist_ok=True)
     said, gone, backup = [], store.archived(), held(holds)
     sums = dict(reversed(line.split("  ", 1)) for line in (packs / "SHA256SUMS").read_text().splitlines()) if (packs / "SHA256SUMS").is_file() else {}
-    here = {}  # folder: its packs that are on this machine, the first one first
-    for path in sorted(packs.iterdir()):
+    here = {}  # folder: its packs that are on this machine: the one of the whole folder, then those of what came later, in their order
+    for path in packs.iterdir():
         name = re.fullmatch(PACK, path.name)
         if name:
-            here.setdefault(int(name[1]), []).append(path)
+            here.setdefault(int(name[1]), []).append((int(name[2] or 0), path))
+    here = {number: [path for _, path in sorted(found)] for number, found in here.items()}
     newest = store.one("SELECT MAX(id) AS n FROM matches")["n"] or 0
     for number, folder in sorted((int(path.name), path) for path in loose.iterdir() if path.is_dir() and re.fullmatch(r"\d{4,}", path.name)) if loose.is_dir() else []:
         whole, part, seen = packs / f"{folder.name}.tar.gz", packs / f"{folder.name}.part.tar.gz", time.time() - 1
@@ -196,11 +197,13 @@ def keep(data, store, limit=None, holds=None, now=None):
             continue  # nothing came since
         late = {path.name for path in folder.glob("*.yrp")} - members(packed)
         if late:
-            after = max((int(name[2]) for name in (re.fullmatch(PACK, known) for known in sums) if name and int(name[1]) == number and name[2]), default=0)
+            # the next number after all there ever were: the list knows those that are gone, the disk those a night that broke off left out of it
+            after = max((int(name[2]) for name in (re.fullmatch(PACK, known) for known in {*sums, *(path.name for path in packed)})
+                         if name and int(name[1]) == number and name[2]), default=0)
             more = packs / f"{folder.name}-{after + 1}.tar.gz"
             lines = [line for line in labels(store, sorted({int(name.split("-")[0]) for name in late}), now) if line["file"] in late]
             pack(folder, more, dumps(lines), now, seen, late)
-            sums[more.name] = hashlib.sha256(more.read_bytes()).hexdigest()  # at once: the next number is counted from this list
+            sums[more.name] = hashlib.sha256(more.read_bytes()).hexdigest()
             here.setdefault(number, []).append(more)
             said.append(f"packed {more.name[:-len('.tar.gz')]}: {len(late)} replays that came after their folder was packed")
         elif packed:

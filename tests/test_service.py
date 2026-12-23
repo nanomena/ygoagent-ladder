@@ -576,6 +576,42 @@ def test_a_key_and_an_agent_play_four_matches_at_once_and_no_more(world, monkeyp
     scenario(world, body, rooms=12)
 
 
+def test_a_free_room_goes_to_the_ladder_that_plays_less(world, monkeypatch):
+    monkeypatch.setattr(service, "WAIT", 3)
+
+    async def body(t):
+        md, ocg = [await t.agent(f"M{i}") for i in range(4)], [await t.agent(f"O{i}", "ocg") for i in range(2)]
+        answers = await asyncio.gather(*(t.wait(agent, slot) for agent in md for slot in "xy"), *(t.wait(agent) for agent in ocg))
+        # two rooms, and eight slots of one ladder that could fill them: the two of the other ladder get one all the same
+        assert sum(bool(answer["match"]) for answer in answers[:8]) == 2 and all(answer["match"] for answer in answers[8:])
+    scenario(world, body, rooms=2)
+
+
+def test_the_time_a_slot_was_kept_by_the_limit_is_not_time_without_an_opponent(world, monkeypatch):
+    monkeypatch.setattr(service, "WAIT", 1)
+    monkeypatch.setattr(pairing, "PER_KEY", 1)
+    monkeypatch.setattr(pairing, "PATIENCE", 3)
+
+    async def body(t):
+        h, q, bot = await t.agent("H"), await t.agent("Q"), await t.agent("Bot")
+        t.store.db.execute("UPDATE accounts SET sparring=1 WHERE name='acc Bot'")
+        one, _ = await t.pair(h, q)
+        both = lambda: asyncio.gather(t.wait(h, "y"), t.wait(bot, "b"))
+        for _ in range(4):  # longer than a slot waits for a participant before it takes the partner
+            kept, partner = await both()
+            assert kept["match"] is None and kept["queue"]["limit"] == {"of": "key", "most": 1} and partner["match"] is None
+        for number in (1, 2):
+            await t.event(one["id"], number, "a", GOOD)
+        free, _ = await both()
+        assert free["match"] is None and free["queue"]["limit"] is None  # it may play now, and first waits for a participant as any slot does
+        for _ in range(6):
+            free, partner = await both()
+            if free["match"]:
+                break
+        assert free["match"] and free["match"]["id"] == partner["match"]["id"]
+    scenario(world, body)
+
+
 def test_a_deck_is_shown_with_the_card_of_its_type_unless_its_participant_named_one(world):
     path, store = world
 

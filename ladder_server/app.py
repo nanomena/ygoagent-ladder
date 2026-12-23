@@ -129,6 +129,7 @@ class Ladder:
         self.card_tag = f'"{hashlib.sha256(self.card_file).hexdigest()[:32]}"'
         self.waiting = {}  # slot: (entry, deck, slot, future)
         self.queued = {}  # slot: (entry, waiting since, last seen), across the many requests of one wait
+        self.limited = {}  # slot: when it was last kept from a match by the limit of its key or agent
         self.sparred = {}  # slot whose last match was against a sparring partner: when somebody it could wait for was last playing
         self.quiet_until = 0  # after a message to the administrator failed
         self.opening = {}  # slot: the future of the match whose room is being opened
@@ -326,6 +327,7 @@ class Ladder:
             self.seen_waiting(slot, entry, since)
             wish = body.get("sparring")  # "auto", or nothing from an older SDK: participants, and the partner when there is none
             self.wishes = {name: value for name, value in self.wishes.items() if name in self.queued and name != slot}
+            self.limited = {name: value for name, value in self.limited.items() if name in self.queued}
             if isinstance(wish, str) and wish in WISHES:
                 self.wishes[slot] = wish
         self.asking[slot] = self.asking.get(slot, 0) + 1
@@ -475,33 +477,46 @@ class Ladder:
         return self.switch("PAUSE") or time.time() < self.held_until
 
     async def pair(self):
-        """Start matches while there are rooms and willing agents."""
+        """Start matches while there are rooms and willing agents. Each room goes to the ladder whose two play the fewest
+        matches now, to participants before the sparring partner: neither ladder waits until the other runs out of agents."""
         if self.held() or not self.waiting or not await self.engine_ready():  # also for one alone: it may be waiting for others to finish
             return
+        seasons = {}
         for ladder in {entry["ladder"] for entry, *_ in self.waiting.values()}:
             season = self.store.season(ladder)
-            if not season or season["status"] != "open":
-                continue
-            counts = self.store.pair_games(season["id"])
-            while not self.held():  # opening a room takes time, so look again before each
-                load, held = self.loads()
-                rooms = self.config["max_rooms"] - sum(load.values()) // 2
-                if rooms <= 0:
-                    break
-                candidates, playing = [], self.running(season["id"])
-                for slot, (entry, deck, _, future) in self.waiting.items():
-                    left = self.left(entry, load, held)
-                    if entry["season"] == season["id"] and not future.done() and self.resting.get(slot, 0) <= time.time() and left > 0:
-                        games = self.store.one("SELECT games FROM entries WHERE id=?", entry["id"])["games"]
-                        candidates.append(pairing.Waiting(slot, entry["id"], entry["account"], bool(entry["internal"]),
-                                                          self.store.strength(entry["id"], deck["kind"]), games, load.get(entry["id"], 0),
-                                                          bool(entry["sparring"]), time.time() - self.queued[slot][1],
-                                                          pairing.SECOND if self.patient(slot, entry, playing) else pairing.PATIENCE,
-                                                          self.wishes.get(slot, "auto"), held.get(entry["account"], 0), left))
-                tight = sum(not one.sparring for one in candidates) > 2 * rooms
-                pair = pairing.choose(candidates, counts, self.rng, tight)
-                if not pair or not await self.start(season, *pair):
-                    break
+            if season and season["status"] == "open":
+                seasons[season["id"]] = (season, self.store.pair_games(season["id"]))
+        while seasons and not self.held():  # opening a room takes time, so look again before each
+            (load, held), now = self.loads(), time.time()
+            for slot, (entry, *_) in self.waiting.items():
+                if self.left(entry, load, held) <= 0:
+                    self.limited[slot] = now  # its wait for an opponent begins when it may play again
+            rooms = self.config["max_rooms"] - sum(load.values()) // 2
+            if rooms <= 0:
+                break
+            candidates, playing = {number: [] for number in seasons}, {number: self.running(number) for number in seasons}
+            for slot, (entry, deck, _, future) in self.waiting.items():
+                left = self.left(entry, load, held)
+                if left > 0 and entry["season"] in seasons and not future.done() and self.resting.get(slot, 0) <= now:
+                    games = self.store.one("SELECT games FROM entries WHERE id=?", entry["id"])["games"]
+                    candidates[entry["season"]].append(pairing.Waiting(
+                        slot, entry["id"], entry["account"], bool(entry["internal"]), self.store.strength(entry["id"], deck["kind"]), games,
+                        load.get(entry["id"], 0), bool(entry["sparring"]), now - max(self.queued[slot][1], self.limited.get(slot, 0)),
+                        pairing.SECOND if self.patient(slot, entry, playing[entry["season"]]) else pairing.PATIENCE,
+                        self.wishes.get(slot, "auto"), held.get(entry["account"], 0), left))
+            tight = sum(not one.sparring for found in candidates.values() for one in found) > 2 * rooms
+            pairs = []
+            for number, found in candidates.items():
+                pair = pairing.choose(found, seasons[number][1], self.rng, tight)
+                if pair:
+                    two = [one for one in found if one.slot in pair]
+                    pairs.append((any(one.sparring for one in two), max(one.held for one in two if not one.sparring),
+                                  len(playing[number]), self.rng.random(), number, pair))
+            if not pairs:
+                break
+            *_, number, pair = min(pairs)
+            if not await self.start(seasons[number][0], *pair):
+                del seasons[number]
 
     async def engine_up(self):
         try:

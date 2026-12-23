@@ -1,5 +1,6 @@
 """Replays for keeping: labels, packs for the backup, and what goes when the disk fills."""
 
+import hashlib
 import io
 import json
 import tarfile
@@ -166,12 +167,21 @@ def test_a_replay_that_comes_after_its_folder_was_packed_reaches_the_backup_befo
         with pytest.raises(archive.Full) as full:  # the next night: nothing new, and the new pack is not held yet
             archive.keep(data, t.store, limit=1, holds=holds, now=late)
         assert full.value.said == [] and packs(data, "0000*") == ["0000-1.tar.gz", "0000.tar.gz"] and t.store.archived() == set()
+        # a night that broke off before it wrote its list, and then one more replay: the pack that is there is not written over
+        first, listed = (data / "replay-archive/0000-1.tar.gz").read_bytes(), data / "replay-archive/SHA256SUMS"
+        listed.write_text("".join(line for line in listed.read_text().splitlines(True) if "0000-1" not in line))
+        (data / "replays/0000/1-9.yrp").write_bytes(GOOD)
+        with pytest.raises(archive.Full) as full:
+            archive.keep(data, t.store, limit=1, holds=holds, now=late)
+        assert full.value.said == ["packed 0000-2: 1 replays that came after their folder was packed"]
+        assert (data / "replay-archive/0000-1.tar.gz").read_bytes() == first and {"0000-1.tar.gz", "0000-2.tar.gz"} <= sums(data).keys()
         with holds.open("a") as out:
-            out.write(f"0000-1 {sums(data)['0000-1.tar.gz']}\n")
+            out.write(f"0000-1 {sums(data)['0000-1.tar.gz']}\n0000-2 {sums(data)['0000-2.tar.gz']}\n")
         with pytest.raises(archive.Full) as full:  # now all of it is held
             archive.keep(data, t.store, limit=1, holds=holds, now=late)
         assert full.value.said == ["removed 0000: the backup holds it"] and t.store.archived() == {0}
         assert not (data / "replays/0000").exists() and packs(data, "0000*") == []
+        assert t.store.one("SELECT sha256 FROM archived WHERE folder=0")["sha256"] == hashlib.sha256(whole).hexdigest()  # of the folder's own pack
     scenario(world, body)
 
 
