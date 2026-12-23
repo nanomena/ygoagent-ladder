@@ -1004,12 +1004,14 @@ def test_faults_are_told_once_and_when_they_are_over(tmp_path, monkeypatch, caps
     run()
     assert "已恢复：磁盘" in sent[1] and watch.known(tmp_path) == {}
     away, pages = {"partner md": "陪练"}, {"pages": "网页"}
-    looks += [away, away, pages, pages, away, {}]
+    looks += [away, away, pages, pages, away, pages, away, {}]
     run()
     run()  # while the pages are away, a partner that was missing is not said to be back
     assert "故障：陪练" in sent[2] and sent[3].strip().startswith("故障：网页") and "陪练" not in sent[3] and watch.known(tmp_path) == away | pages
     run()
     assert "已恢复：网页" in sent[4] and "陪练" not in sent[4]
+    run()  # nor when the pages were away for a moment only
+    assert len(sent) == 5 and watch.known(tmp_path) == away
     run()
     assert "已恢复：陪练" in sent[5] and len(sent) == 6
     monkeypatch.setattr(notify, "send", lambda url, text: (_ for _ in ()).throw(decks.Refused("x", "x", "x")))

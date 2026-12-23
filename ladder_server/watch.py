@@ -92,13 +92,18 @@ def _keep(data, now, told):
 
 
 def run(data, url, host, running, once, sleep=time.sleep):
-    faults, before = look(data, url, host, running, once), known(data, "told")
+    before = known(data, "told")
+
+    def looked():
+        """While the pages do not answer, nobody can say whether a partner is online: one that was missing still is."""
+        found = look(data, url, host, running, once)
+        return found | {name: text for name, text in before.items() if name.startswith("partner ") and "pages" in found}
+
+    faults = looked()
     if set(faults) - set(before):
         sleep(AGAIN)
-        again = look(data, url, host, running, once)
+        again = looked()
         faults = {name: text for name, text in again.items() if name in faults}
-    if "pages" in faults:  # then nobody can say whether a partner is online
-        faults |= {name: text for name, text in before.items() if name.startswith("partner ")}
     new, over = [name for name in faults if name not in before], [name for name in before if name not in faults]
     lines = ["故障：" + faults[name] for name in new] + ["已恢复：" + before[name] for name in over]
     for line in lines:
