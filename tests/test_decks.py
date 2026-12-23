@@ -178,6 +178,14 @@ def test_a_database_without_a_card_of_the_rules_does_not_stop_the_service(cards,
     assert not changed.exists()
     changed.write_text("not json")
     assert load().classify(deck([5]))[0] == "beasts"
+    changed.write_bytes(b'{"themes": [\xff]}')  # written by hand, and no UTF-8
+    assert load().classify(deck([5]))[0] == "beasts" and load().fingerprint() == load().fingerprint()
+    changed.unlink()
+    rules = load()
+    for never in ('{"themes": [], "note": "\ud800"}', '{"themes": ' + "[" * 200000 + "]" * 200000 + "}"):  # cannot be written; nested too deep to read
+        with pytest.raises(decks.Refused):
+            rules.change(never)
+        assert not changed.exists() and rules.classify(deck([5]))[0] == "beasts"  # and the rules in use stay
     assert decks.representative(deck([404, 405]), cards) == 404
 
 

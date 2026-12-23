@@ -57,13 +57,20 @@ class Kinds:
                                           self.shown], ensure_ascii=False, sort_keys=True).encode() + Path(__file__).read_bytes()).hexdigest()
 
     def text(self):
-        return (self.changed if self.changed.exists() else self.default).read_text(encoding="utf-8")
+        """The rules in use, as text. Bytes of a file written by hand that are no UTF-8 are read as U+FFFD, so that such a
+        file cannot keep the service from starting: it is refused or used like any other text."""
+        return (self.changed if self.changed.exists() else self.default).read_bytes().decode("utf-8", errors="replace")
 
     def change(self, text):
         """Use other themes from now on; an empty text brings the default back."""
         if text.strip():
+            try:
+                written = text.encode("utf-8")  # before the rules are taken: a half of a character pair cannot be written
+            except UnicodeEncodeError as problem:
+                raise Refused(f"核心卡表里有写不出来的字符：{problem.reason}", f"the themes hold a character that cannot be written: {problem.reason}",
+                              f"テーマに書き込めない文字があります：{problem.reason}")
             self.use(text)
-            self.changed.write_text(text, encoding="utf-8")
+            self.changed.write_bytes(written)
         else:
             self.use(self.default.read_text(encoding="utf-8"), strict=False)
             self.changed.unlink(missing_ok=True)
@@ -124,12 +131,12 @@ class Kinds:
                     if number(code) not in self.cards:
                         raise ValueError(f"icons: the database has no card {code!r}, named for {key}")
                     icons["+".join(text for _, text in parts)] = number(code)
-                except ValueError:
+                except ValueError as problem:
                     if strict:
                         raise
-                    LOG.error("the deck types' icons: %s cannot be used", key)
+                    LOG.error("the deck types' icons: %s is left out: %s", key, problem)
             self.themes, self.ignore, self.engines, self.names, self.icons = themes, ignore, engines, known, icons
-        except (ValueError, KeyError, TypeError, AttributeError) as problem:
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError) as problem:
             text = f"{type(problem).__name__}: {problem}"
             raise Refused("核心卡表格式不对：" + text, "the themes are not valid: " + text, "テーマの形式が正しくありません：" + text)
 

@@ -17,9 +17,10 @@ name=agent-ladder test= units=(engine gateway web daily cert watch windbot)
 if [ -n "${TEST:-}" ]; then
     name=agent-ladder-test test=--test units=(engine gateway web windbot)
 fi
-rooms=${ROOMS:-$(sed -n 's/.* --max-rooms \([0-9][0-9]*\).*/\1/p' "/etc/systemd/system/$name-web.service" 2>/dev/null | head -1 || true)}
+rooms=${ROOMS:-$(sed -n 's/^ExecStart=.*[[:space:]]--max-rooms[[:space:]=]\{1,\}\([0-9][0-9]*\).*/\1/p' "/etc/systemd/system/$name-web.service" 2>/dev/null | head -1 || true)}
 rooms=${rooms:-6}
 [[ $rooms =~ ^[1-9][0-9]*$ ]] || { echo "ROOMS must be a number above 0: $rooms" >&2; exit 1; }
+echo "matches at once: $rooms"
 root=/opt/$name state=/var/lib/$name etc=/etc/$name windbot=${WINDBOT:-}
 [ -n "$windbot" ] || [ ! -d "$root/windbot" ] || windbot=installed
 fill() {
