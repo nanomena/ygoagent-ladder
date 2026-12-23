@@ -13,6 +13,7 @@ import random
 import re
 import secrets
 import time
+import unicodedata
 import zipfile
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, web
@@ -191,8 +192,8 @@ class Ladder:
     @staticmethod
     def keep_free(name):
         """The sparring partner's own name; with it taken, the partner could not go online. Nor a name that begins
-        with it: the types of the partner's decks are called so."""
-        if name.casefold() == "windbot" or name.casefold().startswith("windbot "):
+        with it, however it is written: the types of the partner's decks are called so."""
+        if "".join(filter(str.isalnum, unicodedata.normalize("NFKC", name).casefold())).startswith("windbot"):
             raise Refused("WindBot 是陪练的名字，请换一个", "WindBot is the name of the sparring partner, choose another", "WindBot は練習相手の名前です。別の名前にしてください")
 
     async def register(self, request):

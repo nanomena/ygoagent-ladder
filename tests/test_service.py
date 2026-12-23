@@ -893,12 +893,13 @@ def test_the_sparring_partner_does_not_keep_participants_apart(world, monkeypatc
 def test_the_name_of_the_sparring_partner_is_kept_free(world):
     async def body(t):
         await t.post("/api/register", {"name": " windbot", "contact": "somebody"}, status=400)
-        await t.post("/api/register", {"name": "WindBot Blackwing", "contact": "somebody"}, status=400)  # the types of its decks are called so
+        for name in ("WindBot Blackwing", "WindBot-Burn", "Wind Bot Burn", "\uff37indBot Burn"):  # the types of its decks are called so
+            await t.post("/api/register", {"name": name, "contact": "somebody"}, status=400)
         with pytest.raises(AssertionError):
             await t.agent("WindBot")
         with pytest.raises(AssertionError):
-            await t.agent("windbot Burn")
-        await t.agent("Windbotter")
+            await t.agent("windbot_Burn")
+        await t.agent("Windy Bot")
     scenario(world, body)
 
 

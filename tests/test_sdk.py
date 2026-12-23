@@ -178,6 +178,13 @@ def test_leaving_waits_for_the_slots_that_are_in_the_agent(monkeypatch):
     assert waiting.wait(5) and seats.leave()  # a slot that waits for the ladder is not waited for,
     gate.set()
     assert seats.over.wait(5) and started == [1]  # and it does not take up the match it is given then
+    gate.clear()
+    waiting.clear()
+    seats = slot()
+    assert waiting.wait(5)
+    seats.stop.set()  # another slot failed: this one plays the match it is given, and then ends
+    gate.set()
+    assert seats.over.wait(5) and started == [1, 1] and command.Seats([]).over.is_set()
 
 
 @pytest.mark.parametrize("busy, deaf, waited_for", [(1.5, False, True), (1.5, True, True), (60, False, False)])

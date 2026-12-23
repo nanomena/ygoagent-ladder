@@ -115,10 +115,12 @@ class Seats:
     the thread as ended while it runs on, and every later join() and is_alive() repeats that."""
 
     def __init__(self, slots):
-        self.stop, self.over, self.games = threading.Event(), threading.Event(), {}
+        self.stop, self.leaving, self.over, self.games = threading.Event(), threading.Event(), threading.Event(), {}
         self.free = threading.Condition()  # told when a slot comes out of the participant's code
         self.running = set(slots)
         self.inside = set(self.running)
+        if not self.running:
+            self.over.set()
 
     def out(self, slot, ended=False):
         with self.free:
@@ -135,7 +137,7 @@ class Seats:
         self.out(slot)
         yield
         with self.free:
-            if self.stop.is_set():
+            if self.leaving.is_set():  # not after a stop for another reason: the match a slot is given then is played
                 raise Left
             self.inside.add(slot)
 
@@ -143,6 +145,7 @@ class Seats:
         """False if a slot is still in the participant's code after LEAVE seconds, or when asked to leave once more."""
         try:
             with self.free:
+                self.leaving.set()
                 self.stop.set()
                 for game in list(self.games.values()):
                     game.leave()
@@ -202,13 +205,13 @@ def play_slot(lobby, args, entry, picker, module, cards, slot, seats):
 
         try:
             game = seats.games[slot] = Match(match, module, cards, args.name, finished=finished)
-            if stop.is_set():
+            if seats.leaving.is_set():
                 return
             game.play(lambda: seats.outside(slot))
         except Left:
             raise
         except (OSError, TimeoutError) as problem:
-            if stop.is_set():
+            if seats.leaving.is_set():
                 return
             failures += 1
             log(say(f"第 {match['id']} 场连接断开（对手离开或网络中断）：{problem}",
