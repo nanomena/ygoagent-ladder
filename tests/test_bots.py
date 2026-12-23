@@ -24,7 +24,8 @@ sys.exit(int(told["Port"]) == 1)
 """
 
 
-def test_a_match_is_told_in_a_file_of_its_own(tmp_path, capsys):
+def test_a_match_is_told_in_a_file_of_its_own(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(partner, "SHORTEST", 0)
     (tmp_path / "stand_in.py").write_text(STAND_IN)
     args = SimpleNamespace(launcher=[sys.executable, "stand_in.py"], windbot=tmp_path)
     cards = partner.Cards(None, tmp_path / "cards.cdb", None)
@@ -39,6 +40,12 @@ def test_a_match_is_told_in_a_file_of_its_own(tmp_path, capsys):
     assert not Path(seen["DeckFile"]).exists()  # nothing of the match stays behind
     said = capsys.readouterr().out
     assert "match 7 with Blackwing: WindBot ended with 0" in said and said.rstrip().endswith("the end") and len(said) < 2200
+    assert partner.play(args, cards, match | {"deck": match["deck"] | {"name": "Black"}}, ["Blackwing", "Burn"])  # the ladder cut the name short
+    assert json.loads((tmp_path / "seen.json").read_text())["Deck"] == "Blackwing"
+    assert partner.play(args, cards, match, ["BlackwingX", "Blackwing"]) and json.loads((tmp_path / "seen.json").read_text())["Deck"] == "Blackwing"
+    monkeypatch.setattr(partner, "SHORTEST", 5)
+    assert not partner.play(args, cards, match)  # so soon, the room turned it away: WindBot ends with 0 then, too
+    monkeypatch.setattr(partner, "SHORTEST", 0)
     (tmp_path / "stand_in.py").write_text(STAND_IN.replace('== 1)', '> 0)'))
     assert not partner.play(args, cards, match)
     room.close()
@@ -46,6 +53,48 @@ def test_a_match_is_told_in_a_file_of_its_own(tmp_path, capsys):
     with pytest.raises(OSError):  # WindBot would end as after a match, and the opponent would win match after match
         partner.play(args, cards, match)
     assert not (tmp_path / "seen.json").exists()
+
+
+def test_no_match_is_waited_for_when_the_duel_port_is_out_of_reach(tmp_path, monkeypatch):
+    room = socket.create_server(("127.0.0.1", 0))
+    asked, port = [], room.getsockname()[1]
+
+    class Away(Exception):
+        """Ends the slot, which runs for ever."""
+
+    class Ladder:
+        def __init__(self, *_told):
+            pass
+
+        def call(self, path):
+            asked.append(path)
+            return {"host": "127.0.0.1", "port": port}
+
+        def enter(self, *told):
+            return {"entry": 1}
+
+        def wait(self, *told):
+            asked.append("wait")
+            raise Away
+
+    reach = partner.Room()
+    reach.reach(Ladder())
+    reach.reach(Ladder())
+    assert asked == ["/api/ladders"]  # once for all slots
+    (tmp_path / "key").write_text("key")
+    args = SimpleNamespace(server="", key_file=tmp_path / "key")
+    legal = SimpleNamespace(of=lambda lobby, ladder: [{"name": "Burn"}])
+    monkeypatch.setattr(partner, "Lobby", Ladder)
+    monkeypatch.setattr(partner, "log", lambda text: None)
+    with pytest.raises(Away):
+        partner.seat(args, None, legal, reach, "md", 0)
+    assert asked == ["/api/ladders", "wait"]
+    room.close()
+    monkeypatch.setattr(partner, "REACHED", -1)
+    monkeypatch.setattr(partner.time, "sleep", lambda seconds: (_ for _ in ()).throw(Away))
+    with pytest.raises(Away):  # an opponent would win without a game, so the slot is not online
+        partner.seat(args, None, legal, reach, "md", 0)
+    assert asked == ["/api/ladders", "wait", "/api/ladders"]
 
 
 def test_the_decks_are_asked_once_for_all_slots(tmp_path, monkeypatch):
